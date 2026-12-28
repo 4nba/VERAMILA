@@ -32,6 +32,10 @@ pub struct Settings {
     /// User processes forced DIRECT (PROCESS-NAME,<exe>,DIRECT).
     #[serde(default)]
     pub direct_processes: Vec<String>,
+    /// System-wide TUN (Wintun) for awg/masque/hybrid instead of the system proxy.
+    /// Needs Wintun + a UAC prompt (mihomo runs from the elevated helper).
+    #[serde(default)]
+    pub tun: bool,
 }
 
 pub const DEFAULT_MASQUE_SNI: &str = "www.apple.com";
@@ -49,6 +53,7 @@ impl Default for Settings {
             autostart: false,
             proxy_processes: Vec::new(),
             direct_processes: Vec::new(),
+            tun: false,
         }
     }
 }
@@ -235,6 +240,7 @@ mod tests {
             autostart: true,
             proxy_processes: vec!["Telegram".into(), "C:\\Apps\\chrome.exe".into()],
             direct_processes: vec!["qBitTorrent".into()],
+            tun: true,
         };
         let fixed = bad.sanitize();
         assert_eq!(fixed.mode, "awg");
@@ -245,6 +251,8 @@ mod tests {
         assert_eq!(fixed.direct_domains, vec!["bar.org"]);
         assert_eq!(fixed.proxy_processes, vec!["Telegram.exe", "chrome.exe"]);
         assert_eq!(fixed.direct_processes, vec!["qBitTorrent.exe"]);
+        assert!(fixed.tun, "tun flag must survive sanitize");
+        assert!(!Settings::default().tun);
         let good = Settings { masque_sni: " 4PDA.to ".into(), ..Settings::default() }.sanitize();
         assert_eq!(good.masque_sni, "4pda.to");
     }
@@ -264,6 +272,7 @@ mod tests {
             autostart: true,
             proxy_processes: vec!["Telegram.exe".into()],
             direct_processes: vec!["qbittorrent.exe".into()],
+            tun: true,
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);

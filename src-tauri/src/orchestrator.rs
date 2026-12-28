@@ -15,7 +15,7 @@ use crate::paths;
 use crate::profile;
 use crate::settings::Settings;
 use crate::tgproxy::{self, TgStatus};
-use crate::{mihomo, sysproxy};
+use crate::{mihomo, sysproxy, tun};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct RuntimeState {
@@ -39,6 +39,10 @@ pub struct RuntimeState {
     /// Telegram MTProto WS proxy sidecar (independent from the tunnel mode).
     pub tg: TgStatus,
     pub tg_available: bool,
+    /// True when the active tunnel runs as a system TUN (Wintun) instead of system proxy.
+    pub tun_active: bool,
+    /// True when `runtime/mihomo/wintun.dll` is staged.
+    pub tun_available: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -66,8 +70,10 @@ pub struct Orchestrator {
     pub sysproxy_on: bool,
     pub tg: TgStatus,
     pub tg_available: bool,
+    pub tun_available: bool,
     mihomo_child: Option<Child>,
     dpi_expected: bool,
+    tun_expected: bool,
     tg_child: Option<Child>,
 }
 
@@ -96,8 +102,10 @@ impl Orchestrator {
             sysproxy_on: false,
             tg: TgStatus::default(),
             tg_available: false,
+            tun_available: false,
             mihomo_child: None,
             dpi_expected: false,
+            tun_expected: false,
             tg_child: None,
         };
         let _ = paths::ensure_data_dirs(&o.data_dir);
@@ -152,6 +160,12 @@ impl Orchestrator {
             Ok(_) => self.log("INFO", &format!("MASQUE-аккаунт готов (SNI {})", self.settings.masque_sni)),
             Err(e) => self.log("WARN", &format!("MASQUE: {e}")),
         }
+        self.tun_available = tun::available(&self.runtime_dir);
+        if self.tun_available {
+            self.log("INFO", "TUN-режим (Wintun) доступен: runtime\\mihomo\\wintun.dll на месте");
+        } else {
+            self.log("WARN", "TUN-режим недоступен: нет runtime\\mihomo\\wintun.dll (scripts\\prepare-runtime.ps1)");
+        }
         self.tg_available = tgproxy::available(&self.runtime_dir);
         if self.tg_available {
             let tg = tgproxy::load_or_create_settings(&self.data_dir);
@@ -176,8 +190,28 @@ impl Orchestrator {
         }
     }
 
-    /// Shared mihomo launcher: port checks, spawn, wait for controller API, enable system proxy.
-    fn spawn_mihomo_with(&mut self, cfg: &Path, label: &str) -> Result<(), String> {
+    fn helper_exe() -> Result<PathBuf, String> {
+        std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .parent()
+            .map(|p| p.join("mila-dpi.exe"))
+            .ok_or_else(|| "не удалось определить путь к mila-dpi.exe".to_string())
+    }
+
+    /// True while any engine/sidecar managed by this orchestrator is running.
+    fn engines_active(&self) -> bool {
+        self.mihomo_child.is_some()
+            || self.dpi_expected
+            || self.tun_expected
+            || tun::pid_path(&self.data_dir).is_file()
+            || dpi::pid_path(&self.data_dir).is_file()
+    }
+
+    /// Shared mihomo launcher.
+    /// - normal: spawns mihomo as a child of the GUI, waits for the controller, enables the system proxy;
+    /// - TUN (`use_tun`): launches the elevated helper (`--tun-job`) which owns mihomo + Wintun,
+    ///   waits for the controller and a stable helper status; the system proxy is NOT touched.
+    fn spawn_mihomo_with(&mut self, cfg: &Path, label: &str, use_tun: bool) -> Result<(), String> {
         let port = self.settings.mihomo_port;
         let cport = self.settings.controller_port;
         if !port_free(port) {
@@ -185,6 +219,60 @@ impl Orchestrator {
         }
         if !port_free(cport) {
             return Err(format!("порт {cport} (controller) занят — смените порт в настройках"));
+        }
+        if use_tun {
+            if !tun::available(&self.runtime_dir) {
+                return Err("TUN-режим недоступен: нет runtime\\mihomo\\wintun.dll — выполните scripts\\prepare-runtime.ps1".into());
+            }
+            let log_path = paths::logs_dir(&self.data_dir).join("mihomo-tun.log");
+            tun::clear_run_files(&self.data_dir);
+            let job = tun::build_job(cfg, &self.data_dir);
+            let job_path = tun::write_job(&self.data_dir, &job)?;
+            let helper = Self::helper_exe()?;
+            tun::launch_elevated(&helper, &job_path, std::process::id(), &paths::run_dir(&self.data_dir))?;
+            self.log("INFO", &format!("запрошен UAC-запуск mila-dpi.exe (TUN Wintun, {label})"));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut ready = false;
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(250));
+                let st = tun::read_status(&self.data_dir);
+                match st.state.as_str() {
+                    "running" => {
+                        if mihomo::wait_ready(cport, Duration::from_millis(900)).is_ok() {
+                            // mihomo opens the controller before/while creating the Wintun adapter:
+                            // give the helper time to detect a TUN setup error in the mihomo log and
+                            // require the helper + mihomo to still be alive after the grace period.
+                            std::thread::sleep(Duration::from_millis(2000));
+                            let st2 = tun::read_status(&self.data_dir);
+                            if st2.state == "running" {
+                                ready = true;
+                                break;
+                            }
+                            let tail = mihomo::tail_log(&log_path, 700);
+                            let msg = st2.error.unwrap_or_else(|| "mihomo TUN завершился при настройке адаптера".into());
+                            tun::request_stop(&self.data_dir);
+                            return Err(format!("{msg}. Лог TUN: {tail}"));
+                        }
+                    }
+                    "error" => {
+                        tun::clear_run_files(&self.data_dir);
+                        return Err(st.error.unwrap_or_else(|| "TUN-хелпер: ошибка запуска".into()));
+                    }
+                    "stopped" if st.error.is_some() => {
+                        let tail = mihomo::tail_log(&log_path, 700);
+                        return Err(format!("{}. Лог TUN: {tail}", st.error.unwrap_or_default()));
+                    }
+                    _ => {}
+                }
+            }
+            if !ready {
+                tun::request_stop(&self.data_dir);
+                let tail = mihomo::tail_log(&log_path, 700);
+                return Err(format!("TUN не поднялся за 30 с (UAC отклонён или mihomo не стартовал). Лог TUN: {tail}"));
+            }
+            self.tun_expected = true;
+            self.log("OK", &format!("mihomo TUN готов (Wintun): mixed :{port}, controller :{cport}; системный прокси не используется"));
+            return Ok(());
         }
         let log_path = paths::logs_dir(&self.data_dir).join("mihomo.log");
         let mut child = mihomo::spawn(cfg, &self.runtime_dir, &log_path)?;
@@ -234,29 +322,36 @@ impl Orchestrator {
         let proxies = profile::load_proxies(&self.data_dir)?;
         let relay = profile::ensure_relay_provider(&self.data_dir);
         let ai_sni = self.resolve_ai_sni();
-        let cfg = mihomo::write_config(&self.data_dir, &self.settings, &proxies, relay.as_deref(), &ai_sni)?;
+        let use_tun = self.settings.tun && self.active_mode != "dpi";
+        let cfg = mihomo::write_config(&self.data_dir, &self.settings, &proxies, relay.as_deref(), &ai_sni, use_tun)?;
         self.log(
             "INFO",
-            &format!("WARP AWG: {n} прокси, AI-релеи: {}", if relay.is_some() { "да" } else { "нет" }),
+            &format!(
+                "WARP AWG: {n} прокси, AI-релеи: {}, транспорт: {}",
+                if relay.is_some() { "да" } else { "нет" },
+                if use_tun { "TUN (Wintun)" } else { "системный прокси" }
+            ),
         );
-        self.spawn_mihomo_with(&cfg, "WARP AWG")
+        self.spawn_mihomo_with(&cfg, "WARP AWG", use_tun)
     }
 
     fn start_masque(&mut self) -> Result<(), String> {
         let acct = profile::ensure_masque_account(&self.data_dir)?;
         let relay = profile::ensure_relay_provider(&self.data_dir);
         let ai_sni = self.resolve_ai_sni();
-        let cfg = mihomo::write_masque_config(&self.data_dir, &self.settings, &acct, relay.as_deref(), &ai_sni)?;
+        let use_tun = self.settings.tun && self.active_mode != "dpi";
+        let cfg = mihomo::write_masque_config(&self.data_dir, &self.settings, &acct, relay.as_deref(), &ai_sni, use_tun)?;
         self.log(
             "INFO",
             &format!(
-                "WARP MASQUE: {} эндпоинтов, SNI {}, AI-релеи: {}",
+                "WARP MASQUE: {} эндпоинтов, SNI {}, AI-релеи: {}, транспорт: {}",
                 mihomo::MASQUE_ENDPOINTS.len(),
                 self.settings.masque_sni,
-                if relay.is_some() { "да" } else { "нет" }
+                if relay.is_some() { "да" } else { "нет" },
+                if use_tun { "TUN (Wintun)" } else { "системный прокси" }
             ),
         );
-        self.spawn_mihomo_with(&cfg, "WARP MASQUE")
+        self.spawn_mihomo_with(&cfg, "WARP MASQUE", use_tun)
     }
 
     fn start_dpi_helper(&mut self) -> Result<(), String> {
@@ -271,11 +366,7 @@ impl Orchestrator {
         }
         dpi::clear_run_files(&self.data_dir);
         let job_path = dpi::write_job(&self.data_dir, &job)?;
-        let helper = std::env::current_exe()
-            .map_err(|e| e.to_string())?
-            .parent()
-            .map(|p| p.join("mila-dpi.exe"))
-            .ok_or_else(|| "не удалось определить путь к mila-dpi.exe".to_string())?;
+        let helper = Self::helper_exe()?;
         dpi::launch_elevated(&helper, &job_path, std::process::id(), &paths::run_dir(&self.data_dir))?;
         self.log("INFO", &format!("запрошен UAC-запуск mila-dpi.exe (стратегия «{}»)", strategy.name));
 
@@ -316,13 +407,28 @@ impl Orchestrator {
         self.dpi_expected = false;
         self.dpi = DpiStatus::default();
 
-        // 2. mihomo
+        // 2. TUN helper (elevated mihomo + Wintun)
+        if self.tun_expected || tun::pid_path(&self.data_dir).is_file() {
+            self.log("INFO", "остановка TUN (mihomo + Wintun)…");
+            tun::request_stop(&self.data_dir);
+            let deadline = Instant::now() + Duration::from_secs(7);
+            while Instant::now() < deadline && tun::pid_path(&self.data_dir).is_file() {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            if tun::pid_path(&self.data_dir).is_file() {
+                self.log("WARN", "TUN-хелпер не ответил на stop за 7 с (завершится сам при потере родителя)");
+            }
+            tun::clear_run_files(&self.data_dir);
+        }
+        self.tun_expected = false;
+
+        // 3. mihomo (non-TUN)
         if let Some(mut child) = self.mihomo_child.take() {
             self.log("INFO", "остановка mihomo…");
             mihomo::stop_child(&mut child);
         }
 
-        // 3. system proxy
+        // 4. system proxy
         if self.sysproxy_on || sysproxy::backup_exists(&self.data_dir) {
             match sysproxy::disable(&self.data_dir) {
                 Ok(()) => self.log("INFO", "системный прокси восстановлен"),
@@ -339,7 +445,7 @@ impl Orchestrator {
         if !matches!(mode.as_str(), "dpi" | "awg" | "hybrid" | "masque") {
             return Err(format!("неизвестный режим: {mode}"));
         }
-        if self.status == "connected" || self.status == "error" || self.mihomo_child.is_some() || self.dpi_expected {
+        if self.status == "connected" || self.status == "error" || self.engines_active() {
             self.stop_engines();
         }
         self.status = "starting".into();
@@ -349,7 +455,8 @@ impl Orchestrator {
         self.egress = None;
         self.active_mode = mode.clone();
         self.detail = "Запуск…".into();
-        self.log("INFO", &format!("подключение: режим {mode}"));
+        let use_tun = self.settings.tun && mode != "dpi";
+        self.log("INFO", &format!("подключение: режим {mode}, транспорт: {}", if mode == "dpi" { "DPI" } else if use_tun { "TUN (Wintun)" } else { "системный прокси" }));
 
         let res = match mode.as_str() {
             "dpi" => self.start_dpi_helper(),
@@ -364,11 +471,16 @@ impl Orchestrator {
                 self.settings.mode = mode.clone();
                 let _ = self.settings.save(&self.data_dir);
                 self.status = "connected".into();
-                self.detail = match mode.as_str() {
-                    "dpi" => "DPI · zapret (winws + WinDivert)".to_string(),
-                    "awg" => format!("WARP AWG · mihomo :{}", self.settings.mihomo_port),
-                    "masque" => format!("WARP MASQUE · mihomo :{} (SNI {})", self.settings.mihomo_port, self.settings.masque_sni),
-                    _ => format!("Гибрид · mihomo :{} + zapret DPI", self.settings.mihomo_port),
+                self.detail = match (mode.as_str(), use_tun) {
+                    ("dpi", _) => "DPI · zapret (winws + WinDivert)".to_string(),
+                    ("awg", true) => format!("WARP AWG · TUN (Wintun) · mihomo :{}", self.settings.mihomo_port),
+                    ("awg", false) => format!("WARP AWG · mihomo :{}", self.settings.mihomo_port),
+                    ("masque", true) => {
+                        format!("WARP MASQUE · TUN (Wintun) · :{} (SNI {})", self.settings.mihomo_port, self.settings.masque_sni)
+                    }
+                    ("masque", false) => format!("WARP MASQUE · mihomo :{} (SNI {})", self.settings.mihomo_port, self.settings.masque_sni),
+                    (_, true) => format!("Гибрид · TUN (mihomo :{}) + zapret DPI", self.settings.mihomo_port),
+                    (_, false) => format!("Гибрид · mihomo :{} + zapret DPI", self.settings.mihomo_port),
                 };
                 self.proxy_port = if mode == "dpi" { None } else { Some(self.settings.mihomo_port) };
                 self.log("OK", &format!("подключено: {}", self.detail));
@@ -386,7 +498,7 @@ impl Orchestrator {
     }
 
     pub fn disconnect(&mut self) {
-        if self.status == "stopped" && self.mihomo_child.is_none() && !self.dpi_expected {
+        if self.status == "stopped" && !self.engines_active() {
             self.detail = "Отключено".into();
             return;
         }
@@ -422,8 +534,33 @@ impl Orchestrator {
         self.dpi = st;
     }
 
+    /// Checks whether the elevated TUN helper is still alive and reflects that in the state.
+    fn refresh_tun_status(&mut self) {
+        if !self.tun_expected {
+            return;
+        }
+        let st = tun::read_status(&self.data_dir);
+        if st.state == "running" {
+            return;
+        }
+        self.tun_expected = false;
+        let msg = st.error.clone().unwrap_or_else(|| "TUN-хелпер завершился".to_string());
+        self.log("WARN", &format!("TUN: {msg}"));
+        if self.status == "connected" && self.active_mode != "dpi" {
+            let other_alive = self.dpi_expected || self.mihomo_child.is_some();
+            if self.active_mode == "hybrid" && other_alive {
+                self.detail = format!("Гибрид · TUN остановлен (DPI активен) · mihomo :{}", self.settings.mihomo_port);
+            } else {
+                self.status = "error".into();
+                self.error = Some(msg);
+                self.detail = "TUN остановлен".into();
+            }
+        }
+    }
+
     pub fn run_canaries(&mut self) -> Result<(), String> {
         self.refresh_dpi_status();
+        self.refresh_tun_status();
         if self.status != "connected" {
             return Err("Сначала подключитесь".into());
         }
@@ -494,6 +631,9 @@ impl Orchestrator {
             || old.masque_sni != self.settings.masque_sni
             || old.proxy_domains != self.settings.proxy_domains
             || old.direct_domains != self.settings.direct_domains
+            || old.proxy_processes != self.settings.proxy_processes
+            || old.direct_processes != self.settings.direct_processes
+            || old.tun != self.settings.tun
             || old.dpi_strategy != self.settings.dpi_strategy;
         if routing_changed && self.status == "connected" {
             self.log("INFO", "изменения применятся после переподключения (ВЫКЛ → ВКЛ)");
@@ -571,7 +711,7 @@ impl Orchestrator {
     /// DPI Autopilot: screens every staged strategy (one UAC prompt), keeps the best
     /// one running, saves it as the preferred strategy and switches to DPI mode.
     pub fn autopick_dpi(&mut self) -> Result<(), String> {
-        if self.status == "connected" || self.status == "error" || self.mihomo_child.is_some() || self.dpi_expected {
+        if self.status == "connected" || self.status == "error" || self.engines_active() {
             self.stop_engines();
         }
         let strategies = dpi::load_strategies(&self.runtime_dir);
@@ -594,11 +734,7 @@ impl Orchestrator {
         let res = (|| -> Result<(), String> {
             dpi::clear_run_files(&self.data_dir);
             let job_path = dpi::write_job(&self.data_dir, &job)?;
-            let helper = std::env::current_exe()
-                .map_err(|e| e.to_string())?
-                .parent()
-                .map(|p| p.join("mila-dpi.exe"))
-                .ok_or_else(|| "не удалось определить путь к mila-dpi.exe".to_string())?;
+            let helper = Self::helper_exe()?;
             dpi::launch_elevated(&helper, &job_path, std::process::id(), &paths::run_dir(&self.data_dir))?;
             self.log("INFO", "запрошен UAC-запуск mila-dpi.exe (автопилот DPI)");
             let deadline = Instant::now() + Duration::from_secs(150);
@@ -713,7 +849,7 @@ impl Orchestrator {
             .ok_or_else(|| "не найден scripts\\fetch-runtime.ps1 рядом с приложением (запустите из папки проекта или распакованной сборки)".to_string())?;
 
         // Everything that locks files in runtime/ must be stopped before replacing them.
-        if self.status == "connected" || self.status == "error" || self.mihomo_child.is_some() || self.dpi_expected {
+        if self.status == "connected" || self.status == "error" || self.engines_active() {
             self.stop_engines();
         }
         self.status = "stopped".into();
@@ -792,6 +928,7 @@ impl Orchestrator {
 
     pub fn snapshot(&mut self) -> RuntimeState {
         self.refresh_dpi_status();
+        self.refresh_tun_status();
         self.refresh_tg();
         RuntimeState {
             status: self.status.clone(),
@@ -813,6 +950,8 @@ impl Orchestrator {
                 .collect(),
             tg: self.tg.clone(),
             tg_available: self.tg_available,
+            tun_active: self.tun_expected,
+            tun_available: self.tun_available,
         }
     }
 }

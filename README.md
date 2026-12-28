@@ -102,10 +102,19 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
 
 ### Что дальше (MVP-2 остаток)
 
-- TUN-режим (Wintun) для per-domain/per-app маршрутизации без системного прокси.
-- Установщик/служба Windows, трей.
-- Живая проверка DPI на winws2 (нужен клик UAC; парсер и рантайм уже готовы).
-- Фоновое автообновление и self-update приложения (после собственного релиз-канала).
+Закрыто 29.12.2026: TUN-режим (Wintun) — см. раздел ниже; трей + close-to-tray;
+установщик/деинсталлятор `scripts\install.ps1` / `uninstall.ps1`; суточная фоновая
+проверка обновлений движков; per-app списки процессов (`PROCESS-NAME`).
+
+Осталось:
+- Живая проверка TUN и DPI на winws2 (нужен клик UAC; логика и конфиги проверены
+  автотестами и не-elevated прогоном хелпера).
+- Нативный per-flow TUN-роутер как в VelaMirel (smoltcp/vela-tun) — сейчас TUN
+  работает через mihomo + Wintun, чего достаточно для системного перехвата и
+  per-domain/per-app правил.
+- Служба Windows (сейчас UAC-хелпер по требованию).
+- Self-update приложения (после собственного релиз-канала/подписи; движки уже
+  обновляются кнопкой).
 
 ## AI-выход через SNI-proxy (как AiSmartDns в VelaMirel) — 28.12.2026
 
@@ -206,3 +215,56 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
 - **Проверка**: `cargo test` — **35 passed**, clippy чисто, release-сборка собрана,
   портативный комплект проверен запуском из `dist\Mila` с чистыми `%APPDATA%`
   (в т.ч. сценарий без WARPSCOUT — приложение стартует, пишет понятные WARN в лог).
+
+## TUN-режим (Wintun) и закрытие бэклога — 29.12.2026
+
+- **Системный TUN (Wintun)** для режимов WARP AWG / MASQUE / Гибрид — галочка
+  «Системный TUN (Wintun) вместо системного прокси» в настройках:
+  - `mihomo` получает `tun: { enable: true, stack: mixed, auto-route: true,
+    auto-detect-interface: true, mtu: 1500, dns-hijack: [any:53, tcp://any:53] }`;
+    системный прокси не включается, весь трафик (TCP/UDP/DNS) идёт через Wintun,
+    per-domain/per-app правила (`DOMAIN-SUFFIX`, `PROCESS-NAME`) работают как раньше;
+  - **Wintun 0.14.1** (`wintun.dll`, SHA-256 закреплён) кладётся рядом с
+    `runtime\mihomo\mihomo.exe` скриптом `prepare-runtime.ps1`; `make-dist.ps1`
+    требует его в сборке;
+  - mihomo с TUN требует прав администратора, поэтому его запускает тот же узкий
+    UAC-хелпер `mila-dpi.exe --tun-job ...` (GUI остаётся без админа):
+    хелпер сам находит `runtime\mihomo\mihomo.exe` и `wintun.dll` относительно
+    своего exe, принимает только `*.yaml` внутри `%APPDATA%\Mila\cache`, пишет
+    `run\tun.pid`/`run\tun.status.json`, ведёт `logs\mihomo-tun.log`, а дочерний
+    mihomo привязан к Job Object с `KILL_ON_JOB_CLOSE` (падение/убийство хелпера
+    снимает адаптер и маршруты, а не оставляет систему без сети);
+  - в TUN-конфиге `direct-nameserver` заменён с `[system]` на DoH IP
+    (`https://1.1.1.1/dns-query`, `https://8.8.8.8/dns-query`), иначе системный
+    резолвер указывает на TUN-DNS-перехват mihomo и получается петля;
+  - **важная находка**: при ошибке создания TUN-адаптера mihomo не завершается,
+    а продолжает работать с контроллером и mixed-портом (в логе
+    `Start TUN listening error: configure tun interface: Access is denied.`).
+    Хелпер теперь читает лог mihomo, ловит эту строку, убивает mihomo и отдаёт
+    `state=stopped` с текстом ошибки — GUI не покажет «подключено» без TUN;
+  - в гибриде с TUN будет два запроса UAC (TUN-хелпер и DPI-хелпер).
+- **Трей и close-to-tray**: иконка в трее («Открыть Mila» / «Выход»), двойной
+  клик открывает окно; крестик сворачивает в трей (проверено `WM_CLOSE`:
+  процесс жив, окно скрыто; повторный запуск показывает окно первого экземпляра).
+- **Установщик без админа**: `scripts\install.ps1` копирует `mila.exe`,
+  `mila-dpi.exe`, `runtime\`, `scripts\` в `%LOCALAPPDATA%\Programs\Mila`,
+  создаёт ярлык в меню «Пуск» (и на рабочем столе с `-DesktopDir`), по желанию
+  `-Autostart`; `scripts\uninstall.ps1` удаляет всё (данные — только с `-PurgeData`).
+  Проверено в temp-каталоге: установка → ярлыки → удаление.
+- **Per-app маршрутизация**: поля «Приложения через туннель» / «Приложения
+  напрямую» → `PROCESS-NAME,<exe>,<group>` / `DIRECT` сразу после `warpscout.exe`
+  и до IP/доменных правил; `find-process-mode: strict`; нормализация имён
+  (пути/кавычки/.exe, до 100 записей). Для PROCESS-NAME в TUN нужен
+  `find-process-mode: strict` (уже включён).
+- **Фоновая проверка обновлений движков** раз в сутки (маркер
+  `cache\update-check.json`), результат в журнале; в один клик — «Обновить движки».
+- **Исследование гайдов**: [docs/GUIDES_RESEARCH.md](docs/GUIDES_RESEARCH.md),
+  сравнение с `4nba/Mila-YO` — [docs/COMPARE_MILA_YO.md](docs/COMPARE_MILA_YO.md).
+- **Проверка**: `cargo test -- --test-threads=1` — **53 passed, 0 failed**
+  (новые: `tun_config_enables_tun_and_avoids_dns_loop`,
+  `tun_configs_pass_mihomo_dash_t` — `mihomo -t` с TUN, `tun::tests::*`,
+  `settings::*`), clippy чисто; не-elevated прогон `mila-dpi.exe --tun-job`:
+  ошибка TUN в логе поймана, mihomo убит, статус `stopped` с ошибкой, `tun.pid`
+  удалён; job-файл с конфигом вне `cache` отвергнут (`state=error`).
+  Живой TUN (с кликом UAC) остаётся за пользователем: в этой сессии нет прав
+  администратора, поэтому адаптер Wintun создать нельзя.

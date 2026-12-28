@@ -20,6 +20,7 @@ pub mod profile;
 pub mod settings;
 pub mod sysproxy;
 pub mod tgproxy;
+pub mod tun;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};

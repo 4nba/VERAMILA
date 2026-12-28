@@ -64,6 +64,7 @@
     $('#setDirectDomains').value = (data.settings.direct_domains || []).join('\n');
     $('#setProxyApps').value = (data.settings.proxy_processes || []).join('\n');
     $('#setDirectApps').value = (data.settings.direct_processes || []).join('\n');
+    $('#setTun').checked = !!data.settings.tun;
     $('#setAutostart').checked = !!data.settings.autostart;
     if (MODES.some((m) => m.id === data.settings.mode && !m.soon)) {
       selectedMode = data.settings.mode;
@@ -160,6 +161,14 @@
     } else {
       issues.classList.add('hidden');
     }
+
+    // TUN toggle availability (wintun.dll staged or not)
+    const tunBox = $('#setTun');
+    const tunOk = data.tun_available !== false;
+    tunBox.disabled = !tunOk;
+    tunBox.parentElement.title = tunOk
+      ? 'TUN перехватывает весь системный трафик через Wintun и не трогает системный прокси. Нужен UAC (mihomo запускается через mila-dpi.exe).'
+      : 'Нет runtime\\mihomo\\wintun.dll — выполните scripts\\prepare-runtime.ps1';
 
     // canaries / autopilot buttons
     $('#btnCanaries').disabled = !connected || busy;
@@ -373,6 +382,7 @@
       direct_domains: parseDomainList($('#setDirectDomains').value),
       proxy_processes: parseAppList($('#setProxyApps').value),
       direct_processes: parseAppList($('#setDirectApps').value),
+      tun: !!$('#setTun').checked,
       autostart: !!$('#setAutostart').checked,
     };
     const btn = $('#btnSave');

@@ -139,7 +139,21 @@ pub fn build_config_ai(
     relay_provider: Option<&Path>,
     ai_sni: &[(String, String)],
 ) -> Result<String, String> {
-    build_engine_config(settings, proxies, relay_provider, "WARP-AUTO", 5000, ai_sni)
+    build_config_tun(settings, proxies, relay_provider, ai_sni, false)
+}
+
+/// Like [`build_config_ai`], optionally enabling the mihomo `tun:` inbound (Wintun).
+/// TUN mode intercepts all system traffic, so the system proxy is not used and the
+/// `direct-nameserver: [system]` entry is replaced with DoH IPs to avoid a DNS loop
+/// through the TUN DNS hijack.
+pub fn build_config_tun(
+    settings: &Settings,
+    proxies: &[Value],
+    relay_provider: Option<&Path>,
+    ai_sni: &[(String, String)],
+    tun: bool,
+) -> Result<String, String> {
+    build_engine_config(settings, proxies, relay_provider, "WARP-AUTO", 5000, ai_sni, tun)
 }
 
 /// Builds the mihomo YAML profile for MASQUE mode (primary group `MASQUE-AUTO`).
@@ -157,9 +171,19 @@ pub fn build_masque_config_ai(
     relay_provider: Option<&Path>,
     ai_sni: &[(String, String)],
 ) -> Result<String, String> {
+    build_masque_config_tun(settings, acct, relay_provider, ai_sni, false)
+}
+
+pub fn build_masque_config_tun(
+    settings: &Settings,
+    acct: &crate::profile::MasqueAccount,
+    relay_provider: Option<&Path>,
+    ai_sni: &[(String, String)],
+    tun: bool,
+) -> Result<String, String> {
     let proxies = build_masque_proxies(acct, &settings.masque_sni);
     // Cold MASQUE handshakes can take >5 s on a throttled link — give url-test 8 s.
-    build_engine_config(settings, &proxies, relay_provider, "MASQUE-AUTO", 8000, ai_sni)
+    build_engine_config(settings, &proxies, relay_provider, "MASQUE-AUTO", 8000, ai_sni, tun)
 }
 
 fn build_engine_config(
@@ -169,6 +193,7 @@ fn build_engine_config(
     main_group: &str,
     group_timeout_ms: i64,
     ai_sni: &[(String, String)],
+    tun: bool,
 ) -> Result<String, String> {
     let names = crate::profile::proxy_names(proxies);
     if names.is_empty() {
@@ -193,9 +218,33 @@ fn build_engine_config(
         map(vec![("store-selected", Value::Bool(false)), ("store-fake-ip", Value::Bool(true))]),
     );
 
+    // System TUN inbound (Wintun): intercepts all traffic without the system proxy.
+    // `mixed` stack = system TCP + gvisor UDP; auto-detect-interface keeps the WARP /
+    // MASQUE underlay sockets on the physical adapter so they never loop into the TUN.
+    if tun {
+        root.insert(
+            s("tun"),
+            map(vec![
+                ("enable", Value::Bool(true)),
+                ("stack", s("mixed")),
+                ("auto-route", Value::Bool(true)),
+                ("auto-detect-interface", Value::Bool(true)),
+                ("mtu", num(1500)),
+                ("dns-hijack", str_list(&["any:53", "tcp://any:53"])),
+            ]),
+        );
+    }
+
     // DNS: fake-ip + DoH for regular domains; proxy endpoint hostnames (WARP/relay servers)
     // are resolved by the OS resolver directly ("system") — never through the rules/tunnel,
     // otherwise relay domains resolved through a dead relay cause a DNS deadlock.
+    // In TUN mode the OS resolver points at the TUN DNS hijack, so `direct-nameserver`
+    // must use DoH IPs instead of "system" (a loop back into mihomo's own DNS).
+    let direct_dns: &[&str] = if tun {
+        &["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
+    } else {
+        &["system"]
+    };
     root.insert(
         s("dns"),
         map(vec![
@@ -214,7 +263,7 @@ fn build_engine_config(
             ),
             ("default-nameserver", str_list(&["1.1.1.1", "8.8.8.8"])),
             ("proxy-server-nameserver", str_list(&["system"])),
-            ("direct-nameserver", str_list(&["system"])),
+            ("direct-nameserver", str_list(direct_dns)),
             ("nameserver", str_list(&["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"])),
         ]),
     );
@@ -332,8 +381,9 @@ pub fn write_config(
     proxies: &[Value],
     relay_provider: Option<&Path>,
     ai_sni: &[(String, String)],
+    tun: bool,
 ) -> Result<PathBuf, String> {
-    let yaml = build_config_ai(settings, proxies, relay_provider, ai_sni)?;
+    let yaml = build_config_tun(settings, proxies, relay_provider, ai_sni, tun)?;
     let dir = crate::paths::cache_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("mihomo-awg.yaml");
@@ -348,8 +398,9 @@ pub fn write_masque_config(
     acct: &crate::profile::MasqueAccount,
     relay_provider: Option<&Path>,
     ai_sni: &[(String, String)],
+    tun: bool,
 ) -> Result<PathBuf, String> {
-    let yaml = build_masque_config_ai(settings, acct, relay_provider, ai_sni)?;
+    let yaml = build_masque_config_tun(settings, acct, relay_provider, ai_sni, tun)?;
     let dir = crate::paths::cache_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("mihomo-masque.yaml");
@@ -516,6 +567,58 @@ mod tests {
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success(), "mihomo -t failed (relay={}): {stdout}\n{stderr}", relay_opt.is_some());
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tun_config_enables_tun_and_avoids_dns_loop() {
+        let settings = Settings { tun: true, ..Settings::default() };
+        let yaml = build_config_tun(&settings, &sample_proxies(), None, &[], true).unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(doc["tun"]["enable"].as_bool(), Some(true));
+        assert_eq!(doc["tun"]["stack"].as_str(), Some("mixed"));
+        assert_eq!(doc["tun"]["auto-route"].as_bool(), Some(true));
+        assert_eq!(doc["tun"]["auto-detect-interface"].as_bool(), Some(true));
+        let hijack: Vec<&str> = doc["tun"]["dns-hijack"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(hijack.contains(&"any:53") && hijack.contains(&"tcp://any:53"));
+        let direct_dns: Vec<&str> = doc["dns"]["direct-nameserver"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(!direct_dns.contains(&"system"), "TUN must not use system DNS (loop): {direct_dns:?}");
+        assert!(direct_dns.iter().all(|d| d.starts_with("https://")));
+        // Non-TUN keeps the system resolver and has no tun section.
+        let plain = build_config(&Settings::default(), &sample_proxies(), None).unwrap();
+        let pd: Value = serde_yaml::from_str(&plain).unwrap();
+        assert!(pd.get("tun").is_none());
+        let plain_dns: Vec<&str> = pd["dns"]["direct-nameserver"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(plain_dns, vec!["system"]);
+        // MASQUE profile also accepts the TUN inbound.
+        let acct = crate::profile::MasqueAccount { private_key: "PK".into(), public_key: "PUB".into(), ip: "172.16.0.2".into() };
+        let m = build_masque_config_tun(&settings, &acct, None, &[], true).unwrap();
+        let md: Value = serde_yaml::from_str(&m).unwrap();
+        assert_eq!(md["tun"]["enable"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn tun_configs_pass_mihomo_dash_t() {
+        let rt = crate::paths::runtime_dir();
+        let mihomo = rt.join("mihomo").join("mihomo.exe");
+        if !mihomo.is_file() {
+            eprintln!("skip: mihomo.exe not staged");
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("mila-mihomo-tun-t-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let settings = Settings { tun: true, ..Settings::default() };
+        let ai = vec![("gemini.google.com".to_string(), "31.31.207.68".to_string())];
+        // MASQUE keys are real P-256 credentials (not available in unit tests), so `mihomo -t`
+        // validates the AWG TUN profile here; MASQUE TUN shares build_engine_config.
+        let yaml = build_config_tun(&settings, &sample_proxies(), None, &ai, true).unwrap();
+        let cfg = tmp.join("tun-awg.yaml");
+        std::fs::write(&cfg, yaml).unwrap();
+        let out = Command::new(&mihomo).arg("-t").arg("-f").arg(&cfg).arg("-d").arg(&tmp).output().expect("run mihomo -t");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "mihomo -t failed for TUN config: {stdout}\n{stderr}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -15,7 +15,7 @@ foreach ($f in 'mila.exe', 'mila-dpi.exe') {
   }
 }
 $runtime = Join-Path $root 'runtime'
-foreach ($f in 'mihomo\mihomo.exe', 'warpscout\warpscout.exe', 'zapret\winws.exe', 'tgws\tg-ws-proxy.exe') {
+foreach ($f in 'mihomo\mihomo.exe', 'mihomo\wintun.dll', 'warpscout\warpscout.exe', 'zapret\winws.exe', 'tgws\tg-ws-proxy.exe') {
   if (-not (Test-Path -LiteralPath (Join-Path $runtime $f))) {
     throw "нет runtime\$f — выполните scripts\prepare-runtime.ps1 или scripts\fetch-runtime.ps1"
   }
@@ -42,6 +42,12 @@ Mila $Version — портативная сборка для Windows 10/11 x64
 запрос UAC (WinDivert требует прав администратора). Кнопка «X» сворачивает окно в
 трей (выход — правый клик по иконке в трее -> «Выход»).
 
+Системный TUN (Wintun): в настройках включите «Системный TUN (Wintun) вместо
+системного прокси» — тогда для WARP AWG / MASQUE / Гибрида весь трафик (TCP/UDP/DNS)
+идёт через TUN-адаптер, а системный прокси не меняется. TUN требует UAC: mihomo
+запускает привилегированный хелпер mila-dpi.exe (Wintun 0.14.1 уже в runtime).
+В гибриде с включённым TUN будет два запроса UAC (TUN и DPI).
+
 Установка в пользовательский каталог (необязательно, без прав администратора):
   powershell -ExecutionPolicy Bypass -File scripts\install.ps1
   (копирует в %LOCALAPPDATA%\Programs\Mila, создаёт ярлык в меню «Пуск»;
@@ -64,8 +70,10 @@ Mila $Version — портативная сборка для Windows 10/11 x64
 Данные и логи: %APPDATA%\Mila  (settings.json, logs\mila.log, cache\...).
 Antivirus/SmartScreen: сборка не подписана — при предупреждении «Запустить в любом случае».
 
-Обновление движков вручную: scripts\fetch-runtime.ps1 (качает свежие версии из
-релизов GitHub). Автообновления в этой версии нет — см. docs\PORTABILITY_AND_UPDATES.md.
+Обновления: кнопка «Проверить обновления движков» и «Обновить движки» в настройках
+(плюс фоновая проверка раз в сутки — результат в журнале). Обновление движков вручную:
+scripts\fetch-runtime.ps1. Self-update самого приложения пока нет —
+см. docs\PORTABILITY_AND_UPDATES.md.
 "@
 [System.IO.File]::WriteAllText((Join-Path $dist 'INSTALL.txt'), $install, (New-Object System.Text.UTF8Encoding($false)))
 

@@ -111,6 +111,32 @@ function Convert-BatToStrategy([string]$batPath, [string]$id, [string]$name, [st
 
 # 1. mihomo
 Copy-IfExists $MihomoSrc (Join-Path $rt 'mihomo\mihomo.exe')
+# 1b. Wintun (signed driver DLL for mihomo TUN mode) — wintun 0.14.1, sha256 pinned
+$wintunDst = Join-Path $rt 'mihomo\wintun.dll'
+if (Test-Path -LiteralPath $wintunDst) {
+  Write-Host "ok: $wintunDst (already present)"
+} else {
+  $wz = Join-Path $env:TEMP 'wintun-0.14.1.zip'
+  $wd = Join-Path $env:TEMP 'wintun-0.14.1'
+  if (-not (Test-Path -LiteralPath $wz)) {
+    Write-Host 'downloading wintun 0.14.1 (wintun.net)...'
+    Invoke-WebRequest -Uri 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $wz -UseBasicParsing
+  }
+  $wsha = (Get-FileHash -LiteralPath $wz -Algorithm SHA256).Hash.ToLower()
+  if ($wsha -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') {
+    throw "wintun zip sha256 mismatch: $wsha"
+  }
+  if (Test-Path -LiteralPath $wd) { Remove-Item -Recurse -Force -LiteralPath $wd }
+  Expand-Archive -LiteralPath $wz -DestinationPath $wd
+  $wdll = Join-Path $wd 'wintun\bin\amd64\wintun.dll'
+  $dsha = (Get-FileHash -LiteralPath $wdll -Algorithm SHA256).Hash.ToLower()
+  if ($dsha -ne 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce') {
+    throw "wintun.dll sha256 mismatch: $dsha"
+  }
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $wintunDst) | Out-Null
+  Copy-Item -LiteralPath $wdll -Destination $wintunDst -Force
+  Write-Host "ok: $wintunDst (wintun 0.14.1)"
+}
 # 2. warpscout
 Copy-IfExists $WarpscoutSrc (Join-Path $rt 'warpscout\warpscout.exe')
 # 3. Telegram proxy: tg-ws-proxy-rs (MIT, Rust) — single exe, release v2.9.1, sha256 pinned

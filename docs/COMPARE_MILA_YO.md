@@ -64,7 +64,9 @@
   (Smart-DNS: AI/Game/YouTube EU no-ECS) — это буквально архитектура
   VelaMirel, а не обвязка вокруг mihomo/winws.
 - **Wintun L3 TUN** (dpi/hybrid/warp) — системный перехват всего трафика без
-  системного прокси; per-flow логика vela-tun. У Mila (этот проект) TUN нет.
+  системного прокси; per-flow логика vela-tun. У Mila (этот проект) с 29.12.2026
+  тоже есть системный TUN (mihomo + Wintun 0.14.1 через UAC-хелпер, см. README),
+  но стек mihomo/sing-tun, а не нативный smoltcp-роутер Vela.
 - **MASQUE на Rust** (usque-rs: H3 QUIC + H2 TCP, auto-register) — без Go/mihomo.
 - **Telegram-прокси в процессе** (tg-ws-proxy-rs как библиотека) + авто-обновление
   Cloudflare-доменов.
@@ -80,32 +82,37 @@
   tg-ws-proxy-rs 2.9.1, WinDivert) — скачал/распаковал/запустил; плюс
   `install.ps1`/`uninstall.ps1` (ярлыки, автозапуск), `fetch-runtime.ps1`
   (онлайн-загрузка движков), `bootstrap-warp.ps1` (регистрация WARP на чистом ПК).
-- **Работает без админа и без wintun**: WARP AWG (mihomo, 6 эндпоинтов) и
-  WARP MASQUE (8 эндпоинтов H3/H2) — проверены живыми smoke-тестами
-  (YouTube/Discord/GitHub 200, MASQUE ~0.44–0.5 с); системный прокси
-  включается/восстанавливается автоматически с бэкапом.
+- **Работает без админа**: WARP AWG (mihomo, 6 эндпоинтов) и WARP MASQUE
+  (8 эндпоинтов H3/H2) — проверены живыми smoke-тестами (YouTube/Discord/GitHub
+  200, MASQUE ~0.44–0.5 с); системный прокси включается/восстанавливается
+  автоматически с бэкапом. Опционально — **системный TUN** (Wintun 0.14.1
+  в комплекте, mihomo запускает UAC-хелпер `mila-dpi.exe --tun-job`; конфиг и
+  обработка ошибок проверены, живой адаптер — за пользователем из-за UAC).
 - **AI-выход проверен вживую**: SNI-proxy (webshift/bezmezhau DoT + TLS-проба +
   `hosts: '+.domain'` + DIRECT) — Gemini 302, OpenAI 401 при egress WARP `RU`.
 - **Обновления**: `engines.json` + проверка последних релизов GitHub + фоновый
   чек раз в сутки + кнопка «Обновить движки» (`fetch-runtime.ps1 -Latest`).
-- **Зрелость/проверка**: 49 тестов (unit + живые smoke AWG/MASQUE/AI/TG/updater),
+- **Зрелость/проверка**: 53 теста (unit + живые smoke AWG/MASQUE/AI/TG/updater),
   clippy чисто, ревью и доки (`REVIEW-2026-12-28.md`, `PORTABILITY_AND_UPDATES.md`,
   `GUIDES_RESEARCH.md`), elevated-хелпер с закреплённым движком (без запуска
-  всего GUI от админа).
+  всего GUI от админа), Job Object kill-on-close для TUN/DPI движков.
 - **Пользовательская маршрутизация**: списки доменов и процессов (через туннель /
-  напрямую), MASQUE SNI, автозапуск, single-instance, трей, close-to-tray.
+  напрямую), MASQUE SNI, автозапуск, суточная автопроверка обновлений движков,
+  single-instance, трей, close-to-tray, установщик `install.ps1`/`uninstall.ps1`.
 
 ## Вывод
 
 - **Mila-YO архитектурно глубже и ближе к VelaMirel** (нативное Vela-ядро,
   Wintun L3 TUN, Smart-DNS, usque-rs MASQUE, компактность, CI). Это следующий
-  уровень по «нативности» — и именно там закрыт мой главный пробел (TUN/Wintun).
+  уровень по «нативности».
 - **Mila (этот проект) практичнее как готовый продукт сегодня**: портативный
   комплект с движками, установщик, проверенные живьём AWG/MASQUE/AI-выход,
-  обновления, 49 тестов, ревью и понятная безопасность (узкий UAC-хелпер).
-- Что стоит взять из Mila-YO в этот проект: `tun_win.rs` + патч
-  `vela-windows-protect` (IP_UNICAST_IF) для TUN-режима, идеи vela-autopilot/
-  Smart-DNS, CI-workflow и HTTP API.
+  системный TUN (mihomo + Wintun, 29.12), обновления, 53 теста, ревью и
+  понятная безопасность (узкий UAC-хелпер).
+- Что стоит взять из Mila-YO в этот проект: нативный per-flow TUN-роутер
+  (`tun_win.rs` + патч `vela-windows-protect` с `IP_UNICAST_IF`) как замену
+  mihomo-TUN, локальный Smart-DNS-сервер (`:1053`, AI/Game/YouTube no-ECS),
+  vela-autopilot, CI-workflow и HTTP API.
 - Что стоит поправить в Mila-YO: положить `milayo.exe` в релизный zip (иначе
   cmd-скрипты и CLI из README не работают), добавить wintun.dll или его
   авто-загрузку/проверку, запинить коммиты upstream и патчи, расширить тесты

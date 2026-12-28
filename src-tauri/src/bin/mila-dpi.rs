@@ -1,7 +1,14 @@
-//! mila-dpi — elevated helper that owns `winws.exe` (WinDivert requires admin).
+//! mila-dpi — elevated helper that owns `winws.exe` (WinDivert) and/or mihomo TUN (Wintun).
 //!
-//! Launched by the GUI via `ShellExecuteW("runas")`:
+//! Launched by the GUI via `ShellExecuteW("runas")` in one of two modes:
 //!   mila-dpi.exe --parent <gui_pid> --job <dpi-job.json> --run-dir <state dir>
+//!   mila-dpi.exe --parent <gui_pid> --tun-job <tun-job.json> --run-dir <state dir>
+//!
+//! TUN mode pins `<runtime>/mihomo/mihomo.exe` + `wintun.dll` relative to this helper,
+//! accepts only a YAML profile inside `<data>/cache` (TunJob untrusted), redirects
+//! logs to `<data>/logs/mihomo-tun.log`, tracks `run/tun.pid` + `run/tun.status.json`
+//! and kills mihomo (removing the Wintun adapter/routes) on `run/tun.stop`, parent
+//! death or its own termination (kill-on-close job object).
 //!
 //! Security: the job file lives in a user-writable directory, so the helper treats
 //! it as untrusted data. It never executes `job.exe` / `job.cwd` / `job.log_path`:
@@ -24,6 +31,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use mila::dpi::{AutopickResult, DpiJob, DpiStatus};
+use mila::tun::{TunJob, TunStatus};
 
 /// Direct probes used to score a DPI strategy (all three are blocked/throttled without DPI).
 const PROBE_IDS: [&str; 3] = ["youtube", "discord", "github"];
@@ -50,10 +58,11 @@ fn cleanup_run_files(run_dir: &Path) {
     let _ = std::fs::remove_file(run_dir.join("dpi.stop"));
 }
 
-fn parse_args() -> (u32, PathBuf, PathBuf) {
+fn parse_args() -> (u32, PathBuf, PathBuf, PathBuf) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut parent = 0u32;
     let mut job = PathBuf::new();
+    let mut tun_job = PathBuf::new();
     let mut run_dir = PathBuf::new();
     let mut i = 0;
     while i < args.len() {
@@ -66,6 +75,10 @@ fn parse_args() -> (u32, PathBuf, PathBuf) {
                 job = PathBuf::from(&args[i + 1]);
                 i += 2;
             }
+            "--tun-job" if i + 1 < args.len() => {
+                tun_job = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
             "--run-dir" if i + 1 < args.len() => {
                 run_dir = PathBuf::from(&args[i + 1]);
                 i += 2;
@@ -73,7 +86,7 @@ fn parse_args() -> (u32, PathBuf, PathBuf) {
             _ => i += 1,
         }
     }
-    (parent, job, run_dir)
+    (parent, job, tun_job, run_dir)
 }
 
 fn has_engine(dir: &Path) -> bool {
@@ -101,6 +114,41 @@ fn find_zapret_dir() -> Result<PathBuf, String> {
     }
     Err(format!("winws.exe/winws2.exe не найдены рядом с helper (искал runtime\\zapret от {})", dir.display()))
 }
+
+/// Kills the child if this helper dies unexpectedly (TerminateProcess, crash, logoff):
+/// Windows closes the job handle and the `KILL_ON_JOB_CLOSE` limit terminates mihomo,
+/// so the Wintun adapter and the default routes are removed instead of leaking.
+#[cfg(windows)]
+fn assign_kill_on_close_job(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set_ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if set_ok == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+            CloseHandle(job);
+        }
+        // The handle is intentionally kept open for the helper's lifetime (no CloseHandle):
+        // closing it — even by process termination — is what kills the child.
+    }
+}
+
+#[cfg(not(windows))]
+fn assign_kill_on_close_job(_child: &Child) {}
 
 #[cfg(windows)]
 fn parent_alive(pid: u32) -> bool {
@@ -151,7 +199,9 @@ fn spawn_winws(job: &DpiJob, args: &[String]) -> std::io::Result<Child> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.spawn()
+    let child = cmd.spawn()?;
+    assign_kill_on_close_job(&child);
+    Ok(child)
 }
 
 /// Runs the direct canary probes for the ids in `PROBE_IDS` and scores them.
@@ -278,10 +328,224 @@ fn run_autopick(
     Ok(Some((child, best_cand.id.clone(), best_cand.name.clone(), results)))
 }
 
+// ---------------------------------------------------------------------------
+// TUN mode (mihomo + Wintun, elevated)
+// ---------------------------------------------------------------------------
+
+fn log_tun(run_dir: &Path, msg: &str) {
+    let line = format!("[{}] {}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), msg);
+    let path = run_dir.join("tun-helper.log");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn write_tun_status(run_dir: &Path, st: &TunStatus) {
+    if let Ok(body) = serde_json::to_string(st) {
+        let _ = std::fs::write(run_dir.join("tun.status.json"), body);
+    }
+}
+
+/// Locates `<runtime>/mihomo` relative to this executable (never via environment).
+fn find_mihomo_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().ok_or_else(|| "cannot resolve helper directory".to_string())?;
+    let mut anc = dir.to_path_buf();
+    for _ in 0..6 {
+        let cand = anc.join("runtime").join("mihomo");
+        if cand.join("mihomo.exe").is_file() {
+            return Ok(cand);
+        }
+        if !anc.pop() {
+            break;
+        }
+    }
+    let direct = dir.join("mihomo");
+    if direct.join("mihomo.exe").is_file() {
+        return Ok(direct);
+    }
+    Err(format!("mihomo.exe не найден рядом с helper (искал runtime\\mihomo от {})", dir.display()))
+}
+
+fn spawn_mihomo_tun(exe: &Path, config: &Path, home: &Path, log_path: &Path) -> std::io::Result<Child> {
+    let log = OpenOptions::new().create(true).write(true).truncate(true).open(log_path)?;
+    let log_err = log.try_clone()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("-f").arg(config).arg("-d").arg(home);
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = cmd.spawn()?;
+    assign_kill_on_close_job(&child);
+    Ok(child)
+}
+
+/// Handles `--tun-job`: owns one elevated mihomo TUN process.
+fn run_tun_mode(parent_pid: u32, job_path: &Path, cli_run_dir: &Path) -> i32 {
+    let fail = |run_dir: &Path, msg: String| -> i32 {
+        log_tun(run_dir, &format!("error: {msg}"));
+        let _ = std::fs::remove_file(run_dir.join("tun.pid"));
+        let _ = std::fs::remove_file(run_dir.join("tun.stop"));
+        write_tun_status(
+            run_dir,
+            &TunStatus { state: "error".into(), helper_pid: None, mihomo_pid: None, started_at: None, error: Some(msg) },
+        );
+        1
+    };
+    if cli_run_dir.as_os_str().is_empty() {
+        eprintln!("mila-dpi: --run-dir required for --tun-job");
+        return 2;
+    }
+    let run_dir = cli_run_dir.to_path_buf();
+    let _ = std::fs::create_dir_all(&run_dir);
+    // Do not delete `tun.stop` here: the GUI clears run files before launching, and a stop
+    // file written while the UAC prompt was pending means "cancel" (never start orphaned).
+    let my_pid = std::process::id();
+    let _ = std::fs::write(run_dir.join("tun.pid"), my_pid.to_string());
+    let started_at = chrono::Local::now().format("%H:%M:%S").to_string();
+    if run_dir.join("tun.stop").exists() || !parent_alive(parent_pid) {
+        log_tun(&run_dir, "cancelled before start (stop file or parent gone)");
+        let _ = std::fs::remove_file(run_dir.join("tun.pid"));
+        let _ = std::fs::remove_file(run_dir.join("tun.stop"));
+        write_tun_status(&run_dir, &TunStatus::default());
+        return 0;
+    }
+
+    let raw_job: TunJob = match std::fs::read_to_string(job_path).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+        Some(j) => j,
+        None => return fail(&run_dir, format!("не удалось прочитать tun-job {}", job_path.display())),
+    };
+    log_tun(&run_dir, &format!("TUN helper start pid={my_pid} parent={parent_pid}"));
+
+    // Data dir is `<data>/run` → parent; derive cache/log paths instead of trusting the job.
+    let data_dir = match run_dir.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => return fail(&run_dir, "run-dir должен быть <data>\\run".into()),
+    };
+    let cache_dir = data_dir.join("cache");
+    let logs_dir = data_dir.join("logs");
+    let _ = std::fs::create_dir_all(&logs_dir);
+
+    // The profile must be a YAML file directly inside `<data>/cache`.
+    let config = PathBuf::from(&raw_job.config);
+    let (cfg_canon, cache_canon) = match (std::fs::canonicalize(&config), std::fs::canonicalize(&cache_dir)) {
+        (Ok(c), Ok(d)) => (c, d),
+        _ => return fail(&run_dir, format!("конфиг TUN не найден: {}", config.display())),
+    };
+    let ext_ok = matches!(cfg_canon.extension().and_then(|e| e.to_str()), Some("yaml") | Some("yml"));
+    if !cfg_canon.is_file() || cfg_canon.parent() != Some(cache_canon.as_path()) || !ext_ok {
+        return fail(&run_dir, "TUN-конфиг должен быть *.yaml внутри <data>\\cache".into());
+    }
+
+    let mihomo_dir = match find_mihomo_dir() {
+        Ok(d) => d,
+        Err(e) => return fail(&run_dir, e),
+    };
+    let exe = mihomo_dir.join("mihomo.exe");
+    if !mihomo_dir.join("wintun.dll").is_file() {
+        return fail(
+            &run_dir,
+            format!("нет wintun.dll рядом с {} (запустите scripts\\prepare-runtime.ps1)", exe.display()),
+        );
+    }
+    log_tun(&run_dir, &format!("pinned engine: {} (wintun.dll present)", exe.display()));
+
+    let log_path = logs_dir.join("mihomo-tun.log");
+    let mut child = match spawn_mihomo_tun(&exe, &cfg_canon, &cache_dir, &log_path) {
+        Ok(c) => c,
+        Err(e) => return fail(&run_dir, format!("не удалось запустить mihomo (TUN): {e}")),
+    };
+    let mihomo_pid = child.id();
+    write_tun_status(
+        &run_dir,
+        &TunStatus {
+            state: "running".into(),
+            helper_pid: Some(my_pid),
+            mihomo_pid: Some(mihomo_pid),
+            started_at: Some(started_at),
+            error: None,
+        },
+    );
+    log_tun(&run_dir, &format!("mihomo TUN started pid={mihomo_pid} config={}", cfg_canon.display()));
+
+    let mut error: Option<String> = None;
+    let mut tun_up_logged = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    error = Some(format!("mihomo TUN завершился: {status}"));
+                }
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                error = Some(format!("try_wait: {e}"));
+                break;
+            }
+        }
+        // mihomo keeps running when the TUN adapter cannot be created (logs an error but
+        // the controller/mixed port stay up), so watch its log and fail fast instead of
+        // reporting a TUN connection that silently bypasses nothing.
+        if let Ok(text) = std::fs::read_to_string(&log_path) {
+            if text.contains("Start TUN listening error") || text.contains("configure tun interface") {
+                let line = text
+                    .lines()
+                    .find(|l| l.contains("Start TUN listening error") || l.contains("configure tun interface"))
+                    .unwrap_or("TUN error")
+                    .trim();
+                let short: String = line.chars().take(300).collect();
+                error = Some(format!("mihomo не смог поднять TUN: {short}"));
+                log_tun(&run_dir, &format!("TUN setup failed: {short}"));
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            if !tun_up_logged && text.contains("Tun adapter listening at:") {
+                tun_up_logged = true;
+                log_tun(&run_dir, "TUN adapter is up (log marker)");
+            }
+        }
+        if run_dir.join("tun.stop").exists() {
+            log_tun(&run_dir, "stop requested by GUI");
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        if !parent_alive(parent_pid) {
+            log_tun(&run_dir, "parent process is gone, stopping");
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let _ = std::fs::remove_file(run_dir.join("tun.pid"));
+    let _ = std::fs::remove_file(run_dir.join("tun.stop"));
+    write_tun_status(
+        &run_dir,
+        &TunStatus { state: "stopped".into(), helper_pid: None, mihomo_pid: None, started_at: None, error: error.clone() },
+    );
+    log_tun(&run_dir, &format!("TUN helper exit (error={error:?})"));
+    0
+}
+
 fn run() -> i32 {
-    let (parent_pid, job_path, cli_run_dir) = parse_args();
+    let (parent_pid, job_path, tun_job_path, cli_run_dir) = parse_args();
+    if !tun_job_path.as_os_str().is_empty() {
+        return run_tun_mode(parent_pid, &tun_job_path, &cli_run_dir);
+    }
     if job_path.as_os_str().is_empty() {
         eprintln!("usage: mila-dpi.exe --parent <pid> --job <dpi-job.json> --run-dir <dir>");
+        eprintln!("       mila-dpi.exe --parent <pid> --tun-job <tun-job.json> --run-dir <dir>");
         return 2;
     }
     let raw_job: DpiJob = match std::fs::read_to_string(&job_path).ok().and_then(|t| serde_json::from_str(&t).ok()) {
