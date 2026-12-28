@@ -129,6 +129,36 @@ pub fn build_job(runtime_dir: &Path, data_dir: &Path, strategy: &Strategy) -> Dp
     }
 }
 
+/// Screening order for DPI Autopilot: proven presets first (`default`, `alt6`), then
+/// `alt`, `alt2`, `alt3`, … in numeric order, then the remaining variants alphabetically.
+/// The helper stops at the first strategy that passes all canaries, so the common case
+/// (default works) costs a single screening round even with 20+ staged presets.
+pub fn autopick_rank(id: &str) -> (u8, u32, String) {
+    let lower = id.to_ascii_lowercase();
+    if lower == "default" {
+        return (0, 0, String::new());
+    }
+    if lower == "alt6" {
+        return (1, 0, String::new());
+    }
+    if let Some(rest) = lower.strip_prefix("alt") {
+        if rest.is_empty() {
+            return (2, 0, String::new());
+        }
+        if rest.chars().all(|c| c.is_ascii_digit()) {
+            return (2, rest.parse::<u32>().unwrap_or(u32::MAX), String::new());
+        }
+    }
+    (3, 0, lower)
+}
+
+/// Strategies sorted in Autopilot screening order.
+pub fn autopick_candidates(strategies: &[Strategy]) -> Vec<Strategy> {
+    let mut out = strategies.to_vec();
+    out.sort_by(|a, b| autopick_rank(&a.id).cmp(&autopick_rank(&b.id)).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
 /// Job that asks the helper to screen every strategy (DPI Autopilot) and keep the best one.
 pub fn build_autopick_job(runtime_dir: &Path, data_dir: &Path, strategies: &[Strategy]) -> DpiJob {
     let zdir = runtime_dir.join("zapret");
@@ -140,7 +170,7 @@ pub fn build_autopick_job(runtime_dir: &Path, data_dir: &Path, strategies: &[Str
         strategy_id: "autopick".into(),
         strategy_name: "Автопилот DPI".into(),
         log_path: crate::paths::logs_dir(data_dir).join("winws.log").to_string_lossy().to_string(),
-        autopick: strategies
+        autopick: autopick_candidates(strategies)
             .iter()
             .map(|s| DpiCandidate { id: s.id.clone(), name: s.name.clone(), args: resolve_args(&s.args) })
             .collect(),
@@ -298,10 +328,29 @@ mod tests {
             assert!(!c.args.is_empty());
             assert!(c.args.iter().all(|a| !a.contains("{BIN}") && !a.contains("{LISTS}")));
         }
+        // Screening order: default first, then alt6, then alt/alt2../altN numerically.
+        assert_eq!(job.autopick[0].id, "default", "default must be screened first");
+        assert_eq!(job.autopick[1].id, "alt6", "alt6 must be second");
+        let ranks: Vec<(u8, u32, String)> = job.autopick.iter().map(|c| autopick_rank(&c.id)).collect();
+        let mut sorted = ranks.clone();
+        sorted.sort();
+        assert_eq!(ranks, sorted, "autopick order must follow autopick_rank");
         let p = write_job(&data, &job).unwrap();
         let back: DpiJob = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(back.autopick.len(), strategies.len());
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn autopick_rank_orders_presets_naturally() {
+        assert_eq!(autopick_rank("default").0, 0);
+        assert_eq!(autopick_rank("alt6").0, 1);
+        assert_eq!(autopick_rank("alt"), (2, 0, String::new()));
+        assert_eq!(autopick_rank("alt2"), (2, 2, String::new()));
+        assert_eq!(autopick_rank("alt10"), (2, 10, String::new()));
+        assert_eq!(autopick_rank("exp").0, 3);
+        assert!(autopick_rank("alt2") < autopick_rank("alt10"));
+        assert!(autopick_rank("alt10") < autopick_rank("exp"));
     }
 
     #[test]

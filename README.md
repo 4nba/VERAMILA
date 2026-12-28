@@ -161,9 +161,11 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
   Плейсхолдеры: `{BIN}`→`bin\`, `{LISTS}`→`lists\`, `{LUA}`→`lua\`.
 - `dpi.rs`: `engine_exe()` и `mila-dpi.exe` используют `winws.exe` или `winws2.exe`
   (что лежит в `runtime\zapret`), `resolve_args` разворачивает `{LUA}`.
-- Проверено на Flowseal 2.0.0 (сборка в temp-runtime): обе стратегии дают 57 args
-  без `%`-остатков — `--wf-tcp-out=...`, `--lua-init=@{LUA}blobs.lua`,
-  `--name=Domain Quic`, `--lua-desync=fake:blob=quic_google:repeats=6` и т.д.
+- Проверено на Flowseal 2.0.0 (сборка в temp-runtime): **все 24** стратегии
+  (`default`, `ALT`, `ALT2..ALT14`, `EXP`, `FAKE TLS AUTO*`, `SIMPLE FAKE*`)
+  разобраны без `%`-остатков (57–84 args: `--wf-tcp-out=...`,
+  `--lua-init=@{LUA}blobs.lua`, `--name=Domain Quic`,
+  `--lua-desync=fake:blob=quic_google:repeats=6` и т.д.).
 - По умолчанию комплект остаётся на zapret **1.10.4** (winws.exe, живой DPI на нём
   уже проверялся). Переключение на 2.0.0:
   `scripts\fetch-runtime.ps1 -ZapretVersion 2.0.0` (обратно — `-ZapretVersion 1.10.4`).
@@ -260,7 +262,24 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
   `cache\update-check.json`), результат в журнале; в один клик — «Обновить движки».
 - **Исследование гайдов**: [docs/GUIDES_RESEARCH.md](docs/GUIDES_RESEARCH.md),
   сравнение с `4nba/Mila-YO` — [docs/COMPARE_MILA_YO.md](docs/COMPARE_MILA_YO.md).
-- **Проверка**: `cargo test -- --test-threads=1` — **53 passed, 0 failed**
+
+### Все стратегии DPI + умный Автопилот (29.12.2026)
+
+- `prepare-runtime.ps1` теперь разбирает **все** `general*.bat` из комплекта zapret
+  (Flowseal 1.10.4 — 22 стратегии: `default`, `alt`, `alt2..alt13`, `alt6`, `exp`,
+  `fake_tls_auto*`, `simple_fake*`; Flowseal 2.0.0 — 24, добавляется `alt14` и
+  `fake_tls_auto_alt4`). Неподходящий `.bat` пропускается с `SKIP`-предупреждением,
+  `default` обязателен. ID и имена нормализуются (`general (FAKE TLS AUTO).bat` →
+  `fake_tls_auto`), выбор стратегии в настройках показывает все.
+- **Порядок Автопилота**: `default` → `alt6` → `alt`, `alt2`, `alt3`, … (числовой
+  порядок, не алфавитный) → остальные по алфавиту. Хелпер **останавливает перебор
+  на первой стратегии с полным счётом 3/3** (YouTube + Discord + GitHub) — при
+  рабочем `default` проверяется один кандидат, а не 22. Общий дедлайн увеличен до
+  420 с на случай, если все ранние кандидаты слабые.
+- Проверено: оба комплекта (1.10.4 в `runtime\`, 2.0.0 в temp-runtime) разобраны
+  полностью, `dpi::tests::*` (включая `autopick_rank_orders_presets_naturally`)
+  зелёные.
+- **Проверка**: `cargo test -- --test-threads=1` — **54 passed, 0 failed**
   (новые: `tun_config_enables_tun_and_avoids_dns_loop`,
   `tun_configs_pass_mihomo_dash_t` — `mihomo -t` с TUN, `tun::tests::*`,
   `settings::*`), clippy чисто; не-elevated прогон `mila-dpi.exe --tun-job`:

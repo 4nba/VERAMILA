@@ -737,7 +737,9 @@ impl Orchestrator {
             let helper = Self::helper_exe()?;
             dpi::launch_elevated(&helper, &job_path, std::process::id(), &paths::run_dir(&self.data_dir))?;
             self.log("INFO", "запрошен UAC-запуск mila-dpi.exe (автопилот DPI)");
-            let deadline = Instant::now() + Duration::from_secs(150);
+            // Early-stop at the first full-score strategy keeps the typical run short, but the
+            // 20+ staged presets need a generous ceiling when every early candidate scores low.
+            let deadline = Instant::now() + Duration::from_secs(420);
             let mut last_try = String::new();
             while Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(350));
@@ -762,7 +764,7 @@ impl Orchestrator {
                             last_try = cur;
                         }
             }
-            Err("автопилот DPI не завершился за 150 с (UAC отклонён?)".into())
+            Err("автопилот DPI не завершился за 420 с (UAC отклонён?)".into())
         })();
 
         match res {

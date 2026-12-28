@@ -305,7 +305,13 @@ fn run_autopick(
                 res.id, res.score, res.max_score, res.ok, res.total_ms, res.error
             ),
         );
+        let full_score = res.score == max_score;
         results.push(res);
+        if full_score {
+            // First strategy that passes every canary wins — remaining candidates cannot beat it.
+            log(run_dir, "autopick: full score reached, stopping the screening early");
+            break;
+        }
     }
 
     if stop_requested(run_dir, parent_pid) {

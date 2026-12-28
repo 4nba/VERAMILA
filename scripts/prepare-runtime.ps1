@@ -204,18 +204,53 @@ if (Test-Path -LiteralPath $ipsetFull) {
   Copy-IfExists (Join-Path $ZapretSrc 'lists\ipset-all.txt') (Join-Path $zr 'lists\ipset-all.txt')
 }
 
-# 5. strategy presets (general.bat / general (ALT6).bat; формат аргументов зависит от поколения)
-$presets = @(
-  @{ id = 'default'; name = "Zapret default ($($engineExe -replace '\.exe$',''))"; bat = (Join-Path $ZapretSrc 'general.bat') },
-  @{ id = 'alt6';    name = "Zapret ALT6 ($($engineExe -replace '\.exe$',''))";    bat = (Join-Path $ZapretSrc 'general (ALT6).bat') }
-)
-foreach ($p in $presets) {
-  $s = Convert-BatToStrategy -batPath $p.bat -id $p.id -name $p.name -engineExe $engineExe
-  $json = $s | ConvertTo-Json -Depth 6
-  $out = Join-Path $zr "strategies\$($p.id).json"
-  [System.IO.File]::WriteAllText($out, $json, $utf8NoBom)
-  Write-Host "ok: strategy $($p.id) -> $($s.args.Count) args"
+# 5. strategy presets: все general*.bat из комплекта zapret (default, ALT, ALT2..ALT13,
+#    EXP, FAKE TLS AUTO, SIMPLE FAKE ...). Неподходящие .bat пропускаются с предупреждением;
+#    default обязателен. Формат аргументов зависит от поколения движка.
+function Get-StrategyLabel([string]$batName) {
+  $leaf = [System.IO.Path]::GetFileNameWithoutExtension($batName)
+  if ($leaf -ieq 'general') { return 'Default' }
+  $l = $leaf -replace '^general\s*', ''
+  return $l.Trim().Trim('(', ')').Trim()
 }
+function Get-StrategyId([string]$batName) {
+  $label = Get-StrategyLabel $batName
+  if ($label -ieq 'Default') { return 'default' }
+  $id = ($label.ToLower() -replace '[^a-z0-9]+', '_').Trim('_')
+  return $id
+}
+$bats = @(Get-ChildItem -LiteralPath $ZapretSrc -Filter 'general*.bat' -File -ErrorAction SilentlyContinue)
+$ordered = @()
+$defBat = $bats | Where-Object { $_.Name -ieq 'general.bat' } | Select-Object -First 1
+$alt6Bat = $bats | Where-Object { $_.Name -ieq 'general (ALT6).bat' } | Select-Object -First 1
+if ($defBat) { $ordered += $defBat }
+if ($alt6Bat) { $ordered += $alt6Bat }
+$ordered += @($bats | Where-Object {
+    ($null -eq $defBat -or $_.FullName -ne $defBat.FullName) -and
+    ($null -eq $alt6Bat -or $_.FullName -ne $alt6Bat.FullName)
+  } | Sort-Object Name)
+$engineLabel = $engineExe -replace '\.exe$', ''
+$staged = 0
+foreach ($b in $ordered) {
+  $id = Get-StrategyId $b.Name
+  if ($id -eq '') { Write-Host "SKIP strategy $($b.Name): empty id"; continue }
+  $label = Get-StrategyLabel $b.Name
+  try {
+    $s = Convert-BatToStrategy -batPath $b.FullName -id $id -name "Zapret $label ($engineLabel)" -engineExe $engineExe
+  } catch {
+    Write-Host "SKIP strategy $($b.Name): $($_.Exception.Message)"
+    continue
+  }
+  $json = $s | ConvertTo-Json -Depth 6
+  $out = Join-Path $zr "strategies\$id.json"
+  [System.IO.File]::WriteAllText($out, $json, $utf8NoBom)
+  Write-Host "ok: strategy $id -> $($s.args.Count) args ($($b.Name))"
+  $staged++
+}
+if (-not (Test-Path -LiteralPath (Join-Path $zr 'strategies\default.json'))) {
+  throw "не удалось разобрать general.bat из $ZapretSrc (стратегия default обязательна)"
+}
+Write-Host "ok: strategies staged = $staged"
 
 # 6. engines.json — установленные версии движков (читается Mila для проверки обновлений)
 $mihomoLine = ((& (Join-Path $rt 'mihomo\mihomo.exe') -v 2>&1 | Select-Object -First 1) -join ' ')
