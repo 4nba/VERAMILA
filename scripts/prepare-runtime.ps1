@@ -23,19 +23,18 @@ function Copy-IfExists([string]$src, [string]$dst) {
 function Convert-BatToStrategy([string]$batPath, [string]$id, [string]$name) {
   $lines = Get-Content -LiteralPath $batPath -Encoding UTF8
   $cmd = ''
-  $acc = ''
+  $acc = $null
   foreach ($line in $lines) {
     $t = $line.TrimEnd()
-    if ($acc -ne '') {
-      if ($t.EndsWith('^')) { $acc = $acc + ' ' + $t.Substring(0, $t.Length - 1).Trim(); continue }
-      $acc = $acc + ' ' + $t
-      if ($acc -match 'winws\.exe') { $cmd = $acc; break }
-      $acc = ''; continue
+    if ($null -eq $acc) {
+      if ($t -match 'winws\.exe') {
+        if ($t.EndsWith('^')) { $acc = $t.Substring(0, $t.Length - 1).Trim() } else { $cmd = $t }
+      }
+    } else {
+      if ($t.EndsWith('^')) { $acc = $acc + ' ' + $t.Substring(0, $t.Length - 1).Trim() }
+      else { $acc = $acc + ' ' + $t; $cmd = $acc }
     }
-    if ($t -match 'winws\.exe') {
-      if ($t.EndsWith('^')) { $acc = $t.Substring(0, $t.Length - 1).Trim(); continue }
-      $cmd = $t; break
-    }
+    if ($cmd -ne '') { break }
   }
   if ($cmd -eq '') { throw "winws.exe line not found in $batPath" }
 
@@ -57,14 +56,18 @@ function Convert-BatToStrategy([string]$batPath, [string]$id, [string]$name) {
   $outArgs = New-Object System.Collections.ArrayList
   $kept = 0
   foreach ($cl in $clauses) {
-    if (($cl | Where-Object { $_ -match '%GameFilter' }).Count -gt 0) { continue }
-    $clean = @()
+    $clean = @(); $drop = $false
     foreach ($tok in $cl) {
-      if ($tok -match '-user\.txt$') { continue }
-      $t = $tok.Replace('%BIN%', '{BIN}').Replace('%LISTS%', '{LISTS}')
+      # клауза целиком про игровой фильтр (--filter-tcp=%GameFilterTCP%) — выкидываем всю клаузу
+      if ($tok -match '=%GameFilter\w+%?$') { $drop = $true; break }
+      $t = $tok
+      # хвост ,%GameFilterTCP%/%GameFilterUDP% в списке портов --wf-tcp/--wf-udp — отрезаем
+      if ($t -match ',%GameFilter\w+%?$') { $t = $t -replace ',%GameFilter\w+%?$', '' }
+      if ($t -match '-user\.txt$') { continue }
+      $t = $t.Replace('%BIN%', '{BIN}').Replace('%LISTS%', '{LISTS}')
       $clean += $t
     }
-    if ($clean.Count -eq 0) { continue }
+    if ($drop -or $clean.Count -eq 0) { continue }
     if ($kept -gt 0) { [void]$outArgs.Add('--new') }
     foreach ($t in $clean) { [void]$outArgs.Add($t) }
     $kept++
