@@ -644,6 +644,35 @@ impl Orchestrator {
         }
     }
 
+    /// Asks GitHub for the latest upstream engine releases and logs the comparison.
+    /// Read-only: actual updates are applied by `scripts/fetch-runtime.ps1`.
+    pub fn check_engine_updates(&mut self) -> Result<(), String> {
+        self.log("INFO", "проверка обновлений движков (GitHub API)…");
+        let list = crate::engines::check_updates(&self.runtime_dir)?;
+        for u in &list {
+            if u.latest.is_empty() {
+                self.log("WARN", &format!("обновления {}: {}", u.engine, u.note));
+            } else if u.update_available && u.auto_capable {
+                self.log(
+                    "OK",
+                    &format!(
+                        "доступно обновление {}: {} → {} (обновить: scripts\\fetch-runtime.ps1): {}",
+                        u.engine, u.installed, u.latest, u.asset_url
+                    ),
+                );
+            } else if u.update_available {
+                self.log(
+                    "INFO",
+                    &format!("обновление {}: {} → {} — {}: {}", u.engine, u.installed, u.latest, u.note, u.asset_url),
+                );
+            } else {
+                self.log("OK", &format!("{} {} — актуально (последний релиз {})", u.engine, u.installed, u.latest));
+            }
+        }
+        self.log("INFO", "проверка обновлений завершена (применение — вручную: scripts\\fetch-runtime.ps1)");
+        Ok(())
+    }
+
     pub fn shutdown(&mut self) {
         self.stop_tg_inner();
         self.stop_engines();

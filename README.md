@@ -129,6 +129,14 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
   собственного релиз-канала/подписи; движки обновляются скриптом
   `fetch-runtime.ps1` вручную). План внедрения и риски — в
   `docs/PORTABILITY_AND_UPDATES.md`.
+- **Проверка обновлений движков в приложении**: кнопка «Проверить обновления
+  движков» в настройках — `engines.rs` читает `runtime\engines.json` (пишется
+  `prepare-runtime.ps1`) и сравнивает с `releases/latest` GitHub (mihomo,
+  Flowseal zapret, warpscout, tg-ws-proxy-rs); результат — в журнале. Проверка
+  только читает и сообщает; zapret 2.0.0 (winws2) показывается с пометкой «не
+  поддерживается парсером, остаёмся на 1.10.4» и не применяется. Живой тест:
+  mihomo 1.19.36 / warpscout 0.19.0 / tg-ws-proxy-rs 2.9.1 — актуальны,
+  zapret 1.10.4 → 2.0.0 (не auto).
 - **Проверка**: `cargo test` — **35 passed**, clippy чисто, release-сборка собрана,
   портативный комплект проверен запуском из `dist\Mila` с чистыми `%APPDATA%`
   (в т.ч. сценарий без WARPSCOUT — приложение стартует, пишет понятные WARN в лог).

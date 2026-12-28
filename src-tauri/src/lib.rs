@@ -11,6 +11,7 @@
 pub mod autostart;
 pub mod canary;
 pub mod dpi;
+pub mod engines;
 pub mod mihomo;
 pub mod orchestrator;
 pub mod paths;
@@ -100,6 +101,18 @@ async fn autopick_dpi(app: tauri::AppHandle) -> Result<RuntimeState, String> {
     .map_err(|e| format!("autopick task failed: {e}"))?
 }
 
+#[tauri::command]
+async fn check_updates(app: tauri::AppHandle) -> Result<RuntimeState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut o = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
+        o.check_engine_updates()?;
+        Ok(o.snapshot())
+    })
+    .await
+    .map_err(|e| format!("update check task failed: {e}"))?
+}
+
 pub fn run() {
     let data_dir = paths::data_dir();
     let runtime_dir = paths::runtime_dir();
@@ -122,7 +135,8 @@ pub fn run() {
             run_canaries,
             save_settings,
             set_tg,
-            autopick_dpi
+            autopick_dpi,
+            check_updates
         ])
         .build(tauri::generate_context!())
         .expect("error while building Mila")

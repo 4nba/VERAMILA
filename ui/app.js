@@ -162,6 +162,7 @@
     // canaries / autopilot buttons
     $('#btnCanaries').disabled = !connected || busy;
     $('#btnAutopick').disabled = busy || starting;
+    $('#btnCheckUpdates').disabled = busy || starting;
     $('#btnAutopick').textContent = st === 'starting' && data.mode === 'dpi' && /Автопилот/i.test(data.detail || '') ? 'Подбираю…' : 'Автопилот DPI';
     $('#canariesAt').textContent = data.canaries_at ? 'обновлено в ' + data.canaries_at : '';
     renderCanaries();
@@ -316,6 +317,22 @@
       .filter(Boolean);
   }
 
+  async function onCheckUpdatesClick() {
+    if (busy || !data) return;
+    busy = true;
+    render();
+    try {
+      data = await invoke('check_updates');
+    } catch (e) {
+      console.error('check_updates failed', e);
+      alert('Проверка обновлений: ' + e);
+    } finally {
+      busy = false;
+      render();
+      await refresh();
+    }
+  }
+
   async function onSaveClick() {
     if (!data) return;
     const settings = {
@@ -349,6 +366,7 @@
     $('#btnAutopick').addEventListener('click', onAutopickClick);
     $('#btnTg').addEventListener('click', onTgClick);
     $('#btnSave').addEventListener('click', onSaveClick);
+    $('#btnCheckUpdates').addEventListener('click', onCheckUpdatesClick);
     refresh();
     setInterval(refresh, 1300);
   });

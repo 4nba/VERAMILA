@@ -139,7 +139,30 @@ foreach ($p in $presets) {
   Write-Host "ok: strategy $($p.id) -> $($s.args.Count) args"
 }
 
+# 6. engines.json — установленные версии движков (читается Mila для проверки обновлений)
+$mihomoLine = ((& (Join-Path $root 'runtime\mihomo\mihomo.exe') -v 2>&1 | Select-Object -First 1) -join ' ')
+$mihomoVer = if ($mihomoLine -match 'v(\d+\.\d+\.\d+)') { $Matches[1] } else { '' }
+$warpscoutVer = (((& (Join-Path $root 'runtime\warpscout\warpscout.exe') version 2>&1 | Select-Object -First 1) -join ' ').Trim() -replace '^v', '')
+$tgwsRaw = (((& (Join-Path $root 'runtime\tgws\tg-ws-proxy.exe') --version 2>&1 | Select-Object -First 1) -join ' ').Trim())
+$tgwsVer = if ($tgwsRaw -match '(\d+\.\d+\.\d+)') { $Matches[1] } else { $tgwsRaw }
+$zapretVer = ''
+$zver = Join-Path $ZapretSrc 'version.txt'
+if (Test-Path -LiteralPath $zver) {
+  $zapretVer = (Get-Content -LiteralPath $zver -TotalCount 1 -Encoding UTF8).Trim()
+} else {
+  $zsvc = Join-Path $ZapretSrc 'service.bat'
+  if (Test-Path -LiteralPath $zsvc) {
+    $m = Select-String -LiteralPath $zsvc -Pattern 'LOCAL_VERSION=([0-9][0-9A-Za-z\.\-]*)' -Encoding UTF8 | Select-Object -First 1
+    if ($m) { $zapretVer = $m.Matches[0].Groups[1].Value }
+  }
+  if ($zapretVer -eq '') {
+    $leaf = Split-Path -Leaf (Resolve-Path -LiteralPath $ZapretSrc).Path
+    if ($leaf -match '(\d+\.\d+\.\d+[0-9A-Za-z]*)') { $zapretVer = $Matches[1] }
+  }
+}
+$engines = [ordered]@{ mihomo = $mihomoVer; zapret = $zapretVer; warpscout = $warpscoutVer; tgws = $tgwsVer }
+[System.IO.File]::WriteAllText((Join-Path $root 'runtime\engines.json'), ($engines | ConvertTo-Json), $utf8NoBom)
+
 Write-Host ''
 Write-Host '--- runtime summary ---'
-& (Join-Path $root 'runtime\mihomo\mihomo.exe') -v 2>&1 | Select-Object -First 1
-& (Join-Path $root 'runtime\warpscout\warpscout.exe') version 2>&1 | Select-Object -First 1
+Write-Host ("mihomo {0} · zapret {1} · warpscout {2} · tg-ws-proxy {3}" -f $mihomoVer, $zapretVer, $warpscoutVer, $tgwsVer)
