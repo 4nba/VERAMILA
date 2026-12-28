@@ -53,3 +53,26 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
 - **DPI-режим (winws + WinDivert)**: стратегии и job-файл проверены тестами, но запуск
   `mila-dpi.exe` идёт через UAC-запрос (`runas`) — нужен клик пользователя в GUI.
 - **Гибрид**: композиция AWG + DPI проверяется после живого запуска DPI.
+
+## MVP-1.5 (28.12.2026, после ревью)
+
+- **Автопилот DPI**: кнопка «Автопилот DPI» — один UAC-запрос, elevated-хелпер
+  перебирает все стратегии из `runtime/zapret/strategies/*.json`, прогоняет прямые
+  канарейки YouTube / Discord / GitHub, оставляет лучшую (score, затем меньше
+  суммарное время), сохраняет её в настройках и переводит клиент в режим DPI.
+  Подробности скоринга — в `src-tauri/src/bin/mila-dpi.rs`.
+- **Telegram-прокси**: sidecar `tg-ws-proxy-rs` v2.9.1 (MIT, Rust, sha256 закреплён
+  в `scripts/prepare-runtime.ps1`) — кнопка «Включить» в блоке «Telegram-прокси»,
+  ссылка `tg://proxy?...` показывается в UI, секрет хранится в `%APPDATA%\Mila\tg.json`.
+  Работает независимо от режима VPN/DPI.
+- **AI-EXIT fallback**: группа `AI-EXIT` (`fallback`: `RELAY-EXIT` → `WARP-AUTO`,
+  health-check `api.openai.com/v1/models` → 401). Исправлены фильтр `RELAY-EXIT`
+  (`🌍`, без `🇷🇺|TEL`) и DNS (`proxy-server-nameserver: [system]` и др.).
+  Сейчас релеи `*.llimonix.pw` недоступны с этой сети (TCP 443 закрыт) — канарейки
+  Gemini/OpenAI честно показывают ✗; см. `docs/REVIEW-2026-12-28.md`.
+- **Безопасность elevated-хелпера**: `mila-dpi.exe` больше не доверяет `exe/cwd/run_dir`
+  из job-файла — движок закреплён за `<runtime>/zapret/winws.exe` рядом с exe,
+  каталог состояния берётся из `--run-dir` командной строки.
+- **Проверка**: `cargo test -- --test-threads=1` — **26 passed**;
+  `cargo clippy --all-targets` — чисто; GUI проверен скриншотом.
+- **Ревью**: [docs/REVIEW-2026-12-28.md](docs/REVIEW-2026-12-28.md).

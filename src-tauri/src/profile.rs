@@ -9,11 +9,10 @@ use std::path::{Path, PathBuf};
 use serde_yaml::Value;
 
 fn default_warpscout_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("MILA_WARPSCOUT_DIR") {
-        if !p.trim().is_empty() {
+    if let Ok(p) = std::env::var("MILA_WARPSCOUT_DIR")
+        && !p.trim().is_empty() {
             return PathBuf::from(p);
         }
-    }
     PathBuf::from(r"C:\projects\WARPSCOUT")
 }
 

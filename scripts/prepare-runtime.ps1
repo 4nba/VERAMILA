@@ -4,8 +4,7 @@
 param(
   [string]$MihomoSrc   = 'C:\projects\WARPSCOUT\mihomo-lab\mihomo.exe',
   [string]$WarpscoutSrc = 'C:\projects\WARPSCOUT\warpscout.exe',
-  [string]$ZapretSrc   = 'C:\Zapret',
-  [string]$TgwsSrc     = 'C:\Zapret\TgWsProxy.exe'
+  [string]$ZapretSrc   = 'C:\Zapret'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -86,8 +85,25 @@ function Convert-BatToStrategy([string]$batPath, [string]$id, [string]$name) {
 Copy-IfExists $MihomoSrc (Join-Path $root 'runtime\mihomo\mihomo.exe')
 # 2. warpscout
 Copy-IfExists $WarpscoutSrc (Join-Path $root 'runtime\warpscout\warpscout.exe')
-# 3. tgws
-Copy-IfExists $TgwsSrc (Join-Path $root 'runtime\tgws\TgWsProxy.exe')
+# 3. Telegram proxy: tg-ws-proxy-rs (MIT, Rust) — single exe, release v2.9.1, sha256 pinned
+$tgwsDst = Join-Path $root 'runtime\tgws\tg-ws-proxy.exe'
+if (Test-Path -LiteralPath $tgwsDst) {
+  Write-Host "ok: $tgwsDst (already present)"
+} else {
+  $tgwsZip = Join-Path $env:TEMP 'tg-ws-proxy-rs-2.9.1.zip'
+  $tgwsEx  = Join-Path $env:TEMP 'tg-ws-proxy-rs-2.9.1'
+  Write-Host 'downloading tg-ws-proxy-rs v2.9.1 (GitHub release)...'
+  Invoke-WebRequest -Uri 'https://github.com/valnesfjord/tg-ws-proxy-rs/releases/download/v2.9.1/tg-ws-proxy-x86_64-pc-windows-gnu.zip' -OutFile $tgwsZip -UseBasicParsing
+  $sha = (Get-FileHash -LiteralPath $tgwsZip -Algorithm SHA256).Hash.ToLower()
+  if ($sha -ne '294af48cfa451cc6a422285c4046506ae3be3eea7995f1f946878269faf29947') {
+    throw "tg-ws-proxy-rs sha256 mismatch: $sha"
+  }
+  if (Test-Path -LiteralPath $tgwsEx) { Remove-Item -Recurse -Force -LiteralPath $tgwsEx }
+  Expand-Archive -LiteralPath $tgwsZip -DestinationPath $tgwsEx -Force
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $tgwsDst) | Out-Null
+  Copy-Item -LiteralPath (Join-Path $tgwsEx 'tg-ws-proxy.exe') -Destination $tgwsDst -Force
+  Write-Host "ok: $tgwsDst"
+}
 
 # 4. zapret: winws + WinDivert + fakes + lists
 $zr = Join-Path $root 'runtime\zapret'

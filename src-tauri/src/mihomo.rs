@@ -109,18 +109,28 @@ pub fn build_config(settings: &Settings, proxies: &[Value], relay_provider: Opti
         map(vec![("store-selected", Value::Bool(false)), ("store-fake-ip", Value::Bool(true))]),
     );
 
-    // DNS: fake-ip + DoH for regular domains, direct nameservers for proxy endpoints.
+    // DNS: fake-ip + DoH for regular domains; proxy endpoint hostnames (WARP/relay servers)
+    // are resolved by the OS resolver directly ("system") — never through the rules/tunnel,
+    // otherwise relay domains resolved through a dead relay cause a DNS deadlock.
     root.insert(
         s("dns"),
         map(vec![
             ("enable", Value::Bool(true)),
             ("ipv6", Value::Bool(false)),
+            ("cache-algorithm", s("arc")),
+            ("prefer-h3", Value::Bool(false)),
+            ("use-hosts", Value::Bool(true)),
+            ("use-system-hosts", Value::Bool(true)),
+            ("respect-rules", Value::Bool(true)),
             ("enhanced-mode", s("fake-ip")),
             ("fake-ip-range", s("198.18.0.1/16")),
-            ("respect-rules", Value::Bool(true)),
-            ("default-nameserver", str_list(&["223.5.5.5", "119.29.29.29"])),
-            ("proxy-server-nameserver", str_list(&["223.5.5.5", "1.1.1.1"])),
-            ("direct-nameserver", str_list(&["223.5.5.5", "119.29.29.29"])),
+            (
+                "fake-ip-filter",
+                str_list(&["*.lan", "*.local", "localhost", "*.msftconnecttest.com", "*.msftncsi.com"]),
+            ),
+            ("default-nameserver", str_list(&["1.1.1.1", "8.8.8.8"])),
+            ("proxy-server-nameserver", str_list(&["system"])),
+            ("direct-nameserver", str_list(&["system"])),
             ("nameserver", str_list(&["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"])),
         ]),
     );
@@ -159,13 +169,28 @@ pub fn build_config(settings: &Settings, proxies: &[Value], relay_provider: Opti
             ("name", s("RELAY-EXIT")),
             ("type", s("select")),
             ("use", str_list(&["upc"])),
-            ("exclude-filter", s("🇷🇺")),
+            // Only [🌍] relay nodes (skip local-socks / TEL / other helper entries), never RU relays.
+            ("filter", s("🌍")),
+            ("exclude-filter", s("🇷🇺|TEL")),
+        ]));
+        // AI-EXIT: prefer the foreign relay exit; fall back to WARP-AUTO when relays die.
+        // Health probe: unauthenticated api.openai.com/v1/models answers 401 when the exit is
+        // not geo-blocked (403 = country block, timeout = dead relay).
+        groups.push(map(vec![
+            ("name", s("AI-EXIT")),
+            ("type", s("fallback")),
+            ("proxies", str_list(&["RELAY-EXIT", "WARP-AUTO"])),
+            ("url", s("https://api.openai.com/v1/models")),
+            ("expected-status", num(401)),
+            ("interval", num(300)),
+            ("timeout", num(8000)),
+            ("lazy", Value::Bool(false)),
         ]));
     }
     root.insert(s("proxy-groups"), Value::Sequence(groups));
 
     // Rules.
-    let ai_target = if relay.is_some() { "RELAY-EXIT" } else { "WARP-AUTO" };
+    let ai_target = if relay.is_some() { "AI-EXIT" } else { "WARP-AUTO" };
     let mut rules: Vec<Value> = vec![
         s("PROCESS-NAME,warpscout.exe,DIRECT"),
         s("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"),
@@ -301,7 +326,7 @@ mod tests {
         let doc: Value = serde_yaml::from_str(&yaml).unwrap();
         let rules: Vec<&str> = doc["rules"].as_sequence().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         assert!(rules.contains(&"DOMAIN-SUFFIX,gemini.google.com,WARP-AUTO"));
-        assert!(rules.contains(&"DOMAIN-SUFFIX,api.openai.com,WARP-AUTO") == false); // suffix rule uses openai.com
+        assert!(!rules.contains(&"DOMAIN-SUFFIX,api.openai.com,WARP-AUTO")); // suffix rule uses openai.com
         assert!(rules.contains(&"DOMAIN-SUFFIX,openai.com,WARP-AUTO"));
         assert_eq!(rules.last().copied(), Some("MATCH,WARP-AUTO"));
         assert!(doc.get("proxy-providers").is_none());
@@ -320,9 +345,14 @@ mod tests {
         let yaml = build_config(&Settings::default(), &sample_proxies(), Some(&relay)).unwrap();
         let doc: Value = serde_yaml::from_str(&yaml).unwrap();
         let rules: Vec<&str> = doc["rules"].as_sequence().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-        assert!(rules.contains(&"DOMAIN-SUFFIX,gemini.google.com,RELAY-EXIT"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,gemini.google.com,AI-EXIT"));
         let groups = doc["proxy-groups"].as_sequence().unwrap();
         assert!(groups.iter().any(|g| g["name"].as_str() == Some("RELAY-EXIT")));
+        let ai = groups.iter().find(|g| g["name"].as_str() == Some("AI-EXIT")).expect("AI-EXIT group");
+        assert_eq!(ai["type"].as_str(), Some("fallback"));
+        let members: Vec<&str> = ai["proxies"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(members, vec!["RELAY-EXIT", "WARP-AUTO"]);
+        assert_eq!(ai["expected-status"].as_u64(), Some(401));
         assert!(doc.get("proxy-providers").is_some());
         let _ = std::fs::remove_dir_all(&tmp);
     }

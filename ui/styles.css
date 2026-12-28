@@ -195,6 +195,23 @@ html, body {
 .egress-row { display: flex; justify-content: space-between; gap: 12px; font-size: 12.5px; font-family: var(--mono); }
 .egress-row .muted { font-family: var(--sans); }
 
+/* telegram sidecar */
+.tg-box {
+  margin-top: 9px; padding: 8px 12px; border-radius: 12px;
+  background: rgba(94, 225, 230, 0.05); border: 1px solid rgba(94, 225, 230, 0.18);
+}
+.tg-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.tg-title { font-weight: 650; font-size: 12.5px; }
+.tg-title .small { font-weight: 400; margin-left: 4px; }
+.btn-mini { flex: 0 0 auto; padding: 6px 12px; font-size: 12px; background: rgba(255, 255, 255, 0.06); color: var(--txt); }
+.btn-mini:hover:not(:disabled) { background: rgba(94, 225, 230, 0.18); border-color: rgba(94, 225, 230, 0.45); }
+.btn-mini.on { background: linear-gradient(120deg, #5ee1e6, #8b7cff); color: #06142a; border-color: transparent; }
+.tg-link {
+  display: block; margin-top: 6px; padding: 6px 8px; border-radius: 8px;
+  background: rgba(0, 0, 0, 0.3); color: #cfe9ff; font-family: var(--mono); font-size: 10.5px;
+  word-break: break-all; user-select: text; -webkit-user-select: text; cursor: text;
+}
+
 /* logs */
 .logs-card { min-height: 120px; }
 .logs {

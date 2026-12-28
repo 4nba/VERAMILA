@@ -56,7 +56,7 @@ pub fn probe_ids() -> Vec<&'static str> {
 fn make_agent(proxy_port: Option<u16>) -> Result<ureq::Agent, String> {
     let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).user_agent("Mila/0.1 (Windows)");
     if let Some(port) = proxy_port {
-        let proxy = ureq::Proxy::new(&format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
+        let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
         b = b.proxy(proxy);
     }
     Ok(b.build())
@@ -98,6 +98,32 @@ pub fn run_suite(proxy_port: Option<u16>, direct_ids: &[String]) -> Result<Vec<C
         handles.push(std::thread::spawn(move || probe(&agent, id, name, url, via, accept)));
     }
 
+    let mut out = Vec::new();
+    for h in handles {
+        out.push(h.join().map_err(|_| "canary probe thread panicked".to_string())?);
+    }
+    Ok(out)
+}
+
+/// Runs only the selected probe ids in parallel (used by the DPI autopilot scoring).
+pub fn run_selected(proxy_port: Option<u16>, ids: &[&str]) -> Result<Vec<CanaryResult>, String> {
+    let direct_agent = make_agent(None)?;
+    let proxy_agent = match proxy_port {
+        Some(p) => Some(make_agent(Some(p))?),
+        None => None,
+    };
+    let mut handles = Vec::new();
+    for spec in SPECS {
+        if !ids.contains(&spec.id) {
+            continue;
+        }
+        let (agent, via) = match &proxy_agent {
+            Some(a) => (a.clone(), "proxy"),
+            None => (direct_agent.clone(), "direct"),
+        };
+        let (id, name, url, accept) = (spec.id, spec.name, spec.url, spec.accept);
+        handles.push(std::thread::spawn(move || probe(&agent, id, name, url, via, accept)));
+    }
     let mut out = Vec::new();
     for h in handles {
         out.push(h.join().map_err(|_| "canary probe thread panicked".to_string())?);
@@ -161,6 +187,15 @@ mod tests {
         for r in &res {
             eprintln!("{} ({}) -> ok={} status={:?} {}ms {}", r.name, r.via, r.ok, r.status, r.ms, r.note);
         }
+    }
+
+    #[test]
+    fn run_selected_only_probes_requested_ids() {
+        let res = run_selected(None, &["github", "youtube"]).unwrap();
+        let ids: Vec<&str> = res.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"github") && ids.contains(&"youtube"));
+        assert!(res.iter().all(|r| r.via == "direct"));
     }
 
     #[test]

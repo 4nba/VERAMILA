@@ -155,8 +155,10 @@
       issues.classList.add('hidden');
     }
 
-    // canaries button
+    // canaries / autopilot buttons
     $('#btnCanaries').disabled = !connected || busy;
+    $('#btnAutopick').disabled = busy || starting;
+    $('#btnAutopick').textContent = st === 'starting' && data.mode === 'dpi' && /Автопилот/i.test(data.detail || '') ? 'Подбираю…' : 'Автопилот DPI';
     $('#canariesAt').textContent = data.canaries_at ? 'обновлено в ' + data.canaries_at : '';
     renderCanaries();
 
@@ -173,6 +175,25 @@
     } else {
       egChip.textContent = 'egress —';
       egChip.className = 'chip chip-muted';
+    }
+
+    // telegram sidecar
+    const tg = data.tg || {};
+    const tgAvailable = data.tg_available !== false;
+    const tgBtn = $('#btnTg');
+    tgBtn.disabled = busy || !tgAvailable;
+    tgBtn.classList.toggle('on', !!tg.running);
+    tgBtn.textContent = tg.running ? 'Выключить' : 'Включить';
+    const tgLink = $('#tgLink');
+    if (tg.running) {
+      $('#tgStatus').textContent = 'работает на 127.0.0.1:' + tg.port + ' · секрет …' + (tg.secret_tail || '');
+      tgLink.textContent = tg.link || '';
+      tgLink.classList.remove('hidden');
+    } else {
+      $('#tgStatus').textContent = tgAvailable
+        ? 'остановлен' + (tg.last_error ? ' · ' + tg.last_error : '')
+        : 'tg-ws-proxy.exe не найден (запустите prepare-runtime.ps1)';
+      tgLink.classList.add('hidden');
     }
 
     // logs
@@ -246,6 +267,44 @@
     }
   }
 
+  async function onAutopickClick() {
+    if (busy || !data) return;
+    busy = true;
+    render();
+    try {
+      data = await invoke('autopick_dpi');
+      render();
+      try {
+        data = await invoke('run_canaries');
+      } catch (e) {
+        console.error('canaries failed', e);
+      }
+    } catch (e) {
+      console.error('autopick failed', e);
+    } finally {
+      busy = false;
+      render();
+      await refresh();
+    }
+  }
+
+  async function onTgClick() {
+    if (busy || !data) return;
+    const enable = !(data.tg && data.tg.running);
+    busy = true;
+    render();
+    try {
+      data = await invoke('set_tg', { enabled: enable });
+    } catch (e) {
+      console.error('set_tg failed', e);
+      alert('Telegram-прокси: ' + e);
+    } finally {
+      busy = false;
+      render();
+      await refresh();
+    }
+  }
+
   async function onSaveClick() {
     if (!data) return;
     const settings = {
@@ -272,6 +331,8 @@
     buildModes();
     $('#orb').addEventListener('click', onOrbClick);
     $('#btnCanaries').addEventListener('click', onCanariesClick);
+    $('#btnAutopick').addEventListener('click', onAutopickClick);
+    $('#btnTg').addEventListener('click', onTgClick);
     $('#btnSave').addEventListener('click', onSaveClick);
     refresh();
     setInterval(refresh, 1300);

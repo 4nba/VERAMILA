@@ -185,7 +185,7 @@ mod tests {
         let dir = std::env::temp_dir().join("mila-sysproxy-empty-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(restore_if_backup_exists(&dir).unwrap(), false);
+        assert!(!restore_if_backup_exists(&dir).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

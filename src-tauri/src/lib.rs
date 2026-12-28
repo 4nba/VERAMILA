@@ -16,6 +16,7 @@ pub mod paths;
 pub mod profile;
 pub mod settings;
 pub mod sysproxy;
+pub mod tgproxy;
 
 use std::sync::Mutex;
 
@@ -74,6 +75,30 @@ fn save_settings(state: tauri::State<'_, AppState>, settings: Settings) -> Resul
     Ok(o.snapshot())
 }
 
+#[tauri::command]
+async fn set_tg(app: tauri::AppHandle, enabled: bool) -> Result<RuntimeState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut o = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
+        o.set_tg(enabled)?;
+        Ok(o.snapshot())
+    })
+    .await
+    .map_err(|e| format!("tg task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn autopick_dpi(app: tauri::AppHandle) -> Result<RuntimeState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut o = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
+        o.autopick_dpi()?;
+        Ok(o.snapshot())
+    })
+    .await
+    .map_err(|e| format!("autopick task failed: {e}"))?
+}
+
 pub fn run() {
     let data_dir = paths::data_dir();
     let runtime_dir = paths::runtime_dir();
@@ -81,16 +106,22 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(AppState(Mutex::new(orch)))
-        .invoke_handler(tauri::generate_handler![get_state, connect, disconnect, run_canaries, save_settings])
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            connect,
+            disconnect,
+            run_canaries,
+            save_settings,
+            set_tg,
+            autopick_dpi
+        ])
         .build(tauri::generate_context!())
         .expect("error while building Mila")
         .run(|app_handle, event| {
-            if let tauri::RunEvent::Exit = event {
-                if let Some(state) = app_handle.try_state::<AppState>() {
-                    if let Ok(mut o) = state.0.lock() {
+            if let tauri::RunEvent::Exit = event
+                && let Some(state) = app_handle.try_state::<AppState>()
+                    && let Ok(mut o) = state.0.lock() {
                         o.shutdown();
                     }
-                }
-            }
         });
 }

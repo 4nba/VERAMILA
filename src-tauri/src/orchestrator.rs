@@ -14,6 +14,7 @@ use crate::dpi::{self, DpiStatus};
 use crate::paths;
 use crate::profile;
 use crate::settings::Settings;
+use crate::tgproxy::{self, TgStatus};
 use crate::{mihomo, sysproxy};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -35,6 +36,9 @@ pub struct RuntimeState {
     pub settings: Settings,
     /// Available DPI strategies (for the settings select).
     pub profiles: Vec<ProfileInfo>,
+    /// Telegram MTProto WS proxy sidecar (independent from the tunnel mode).
+    pub tg: TgStatus,
+    pub tg_available: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -60,8 +64,11 @@ pub struct Orchestrator {
     pub runtime_issues: Vec<String>,
     pub dpi: DpiStatus,
     pub sysproxy_on: bool,
+    pub tg: TgStatus,
+    pub tg_available: bool,
     mihomo_child: Option<Child>,
     dpi_expected: bool,
+    tg_child: Option<Child>,
 }
 
 fn port_free(port: u16) -> bool {
@@ -87,8 +94,11 @@ impl Orchestrator {
             runtime_issues: Vec::new(),
             dpi: DpiStatus::default(),
             sysproxy_on: false,
+            tg: TgStatus::default(),
+            tg_available: false,
             mihomo_child: None,
             dpi_expected: false,
+            tg_child: None,
         };
         let _ = paths::ensure_data_dirs(&o.data_dir);
         // Crash recovery: if a previous session died while the system proxy was set, restore it.
@@ -136,6 +146,20 @@ impl Orchestrator {
         match profile::ensure_relay_provider(&self.data_dir) {
             Some(p) => self.log("INFO", &format!("AI-релеи (RELAY-EXIT): {}", p.display())),
             None => self.log("WARN", "AI-релеи (upc-openai.yaml) не найдены — AI-домены пойдут через WARP-AUTO"),
+        }
+        self.tg_available = tgproxy::available(&self.runtime_dir);
+        if self.tg_available {
+            let tg = tgproxy::load_or_create_settings(&self.data_dir);
+            self.tg = TgStatus {
+                running: false,
+                port: tg.port,
+                link: String::new(),
+                secret_tail: tgproxy::secret_tail(&tg.secret),
+                last_error: None,
+            };
+            self.log("INFO", &format!("Telegram-прокси (tg-ws-proxy-rs) готов: порт {}", tg.port));
+        } else {
+            self.log("WARN", "tg-ws-proxy.exe не найден в runtime/tgws — Telegram-прокси недоступен");
         }
         self.log("INFO", &format!("runtime: {} · data: {}", self.runtime_dir.display(), self.data_dir.display()));
         let issues = self.runtime_issues.clone();
@@ -198,7 +222,7 @@ impl Orchestrator {
             .parent()
             .map(|p| p.join("mila-dpi.exe"))
             .ok_or_else(|| "не удалось определить путь к mila-dpi.exe".to_string())?;
-        dpi::launch_elevated(&helper, &job_path, std::process::id())?;
+        dpi::launch_elevated(&helper, &job_path, std::process::id(), &paths::run_dir(&self.data_dir))?;
         self.log("INFO", &format!("запрошен UAC-запуск mila-dpi.exe (стратегия «{}»)", strategy.name));
 
         let deadline = Instant::now() + Duration::from_secs(25);
@@ -290,7 +314,7 @@ impl Orchestrator {
                 self.status = "connected".into();
                 self.detail = match mode.as_str() {
                     "dpi" => "DPI · zapret (winws + WinDivert)".to_string(),
-                    "awg" => format!("WARP AWG · mihomo :{}{}", self.settings.mihomo_port, self.egress_suffix()),
+                    "awg" => format!("WARP AWG · mihomo :{}", self.settings.mihomo_port),
                     _ => format!("Гибрид · mihomo :{} + zapret DPI", self.settings.mihomo_port),
                 };
                 self.proxy_port = if mode == "dpi" { None } else { Some(self.settings.mihomo_port) };
@@ -306,10 +330,6 @@ impl Orchestrator {
                 Err(e)
             }
         }
-    }
-
-    fn egress_suffix(&self) -> String {
-        String::new()
     }
 
     pub fn disconnect(&mut self) {
@@ -400,7 +420,178 @@ impl Orchestrator {
         Ok(())
     }
 
+    fn start_tg_inner(&mut self) -> Result<(), String> {
+        if self.tg_child.is_some() {
+            return Ok(());
+        }
+        if !tgproxy::available(&self.runtime_dir) {
+            return Err("tg-ws-proxy.exe не найден в runtime/tgws (запустите scripts\\prepare-runtime.ps1)".into());
+        }
+        let s = tgproxy::load_or_create_settings(&self.data_dir);
+        if tgproxy::port_in_use(s.port) {
+            return Err(format!("порт {} уже занят (другой Telegram-прокси?)", s.port));
+        }
+        let child = tgproxy::spawn(&self.runtime_dir, &self.data_dir, &s)?;
+        self.tg_child = Some(child);
+        self.tg = TgStatus {
+            running: true,
+            port: s.port,
+            link: tgproxy::link(s.port, &s.secret),
+            secret_tail: tgproxy::secret_tail(&s.secret),
+            last_error: None,
+        };
+        self.log("OK", &format!("Telegram-прокси запущен: 127.0.0.1:{} (ссылка tg:// в интерфейсе)", s.port));
+        Ok(())
+    }
+
+    fn stop_tg_inner(&mut self) {
+        if let Some(mut child) = self.tg_child.take() {
+            mihomo::stop_child(&mut child);
+            self.log("INFO", "Telegram-прокси остановлен");
+        }
+        if self.tg.running || !self.tg.link.is_empty() {
+            self.tg.running = false;
+            self.tg.link.clear();
+        }
+    }
+
+    /// Enables/disables the Telegram proxy sidecar (independent from the tunnel mode).
+    pub fn set_tg(&mut self, enabled: bool) -> Result<(), String> {
+        if enabled {
+            self.start_tg_inner()
+        } else {
+            self.stop_tg_inner();
+            Ok(())
+        }
+    }
+
+    fn refresh_tg(&mut self) {
+        let exited = match self.tg_child.as_mut() {
+            Some(c) => match c.try_wait() {
+                Ok(Some(st)) => Some(Ok(st.to_string())),
+                Ok(None) => None,
+                Err(e) => Some(Err(e.to_string())),
+            },
+            None => None,
+        };
+        if let Some(res) = exited {
+            self.tg_child = None;
+            self.tg.running = false;
+            self.tg.link.clear();
+            let msg = match res {
+                Ok(s) => format!("tg-ws-proxy завершился ({s})"),
+                Err(e) => format!("tg-ws-proxy: {e}"),
+            };
+            self.tg.last_error = Some(msg.clone());
+            self.log("WARN", &msg);
+        }
+    }
+
+    /// DPI Autopilot: screens every staged strategy (one UAC prompt), keeps the best
+    /// one running, saves it as the preferred strategy and switches to DPI mode.
+    pub fn autopick_dpi(&mut self) -> Result<(), String> {
+        if self.status == "connected" || self.status == "error" || self.mihomo_child.is_some() || self.dpi_expected {
+            self.stop_engines();
+        }
+        let strategies = dpi::load_strategies(&self.runtime_dir);
+        if strategies.is_empty() {
+            return Err("не найдены стратегии DPI (runtime/zapret/strategies/*.json)".into());
+        }
+        self.status = "starting".into();
+        self.error = None;
+        self.canaries.clear();
+        self.canaries_at = None;
+        self.egress = None;
+        self.active_mode = "dpi".into();
+        self.detail = "Автопилот DPI: подбор стратегии…".into();
+        self.log(
+            "INFO",
+            &format!("автопилот DPI: проверяю {} стратегий (YouTube / Discord / GitHub напрямую)…", strategies.len()),
+        );
+
+        let job = dpi::build_autopick_job(&self.runtime_dir, &self.data_dir, &strategies);
+        let res = (|| -> Result<(), String> {
+            dpi::clear_run_files(&self.data_dir);
+            let job_path = dpi::write_job(&self.data_dir, &job)?;
+            let helper = std::env::current_exe()
+                .map_err(|e| e.to_string())?
+                .parent()
+                .map(|p| p.join("mila-dpi.exe"))
+                .ok_or_else(|| "не удалось определить путь к mila-dpi.exe".to_string())?;
+            dpi::launch_elevated(&helper, &job_path, std::process::id(), &paths::run_dir(&self.data_dir))?;
+            self.log("INFO", "запрошен UAC-запуск mila-dpi.exe (автопилот DPI)");
+            let deadline = Instant::now() + Duration::from_secs(150);
+            let mut last_try = String::new();
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(350));
+                let st = dpi::read_status(&self.data_dir);
+                if st.state == "running" && st.winws_pid.is_some() {
+                    self.dpi_expected = true;
+                    self.dpi = st;
+                    return Ok(());
+                }
+                if st.state == "error" {
+                    self.dpi = st.clone();
+                    return Err(st.error.unwrap_or_else(|| "ошибка автопилота DPI".into()));
+                }
+                if st.state == "stopped" && st.error.is_some() {
+                    self.dpi = st.clone();
+                    return Err(st.error.unwrap_or_default());
+                }
+                if st.state == "autopick"
+                    && let Some(cur) = st.strategy.clone()
+                        && cur != last_try {
+                            self.log("INFO", &format!("автопилот DPI: проверяется стратегия «{cur}»…"));
+                            last_try = cur;
+                        }
+            }
+            Err("автопилот DPI не завершился за 150 с (UAC отклонён?)".into())
+        })();
+
+        match res {
+            Ok(()) => {
+                let st = self.dpi.clone();
+                for r in &st.autopick {
+                    let lvl = if r.score > 0 { "OK" } else { "WARN" };
+                    self.log(
+                        lvl,
+                        &format!(
+                            "автопилот: {:<42} {}/{} ok={:?} {}мс{}",
+                            r.name,
+                            r.score,
+                            r.max_score,
+                            r.ok,
+                            r.total_ms,
+                            r.error.as_ref().map(|e| format!(" ({e})")).unwrap_or_default()
+                        ),
+                    );
+                }
+                if let Some(best) = st.autopick.iter().max_by(|a, b| a.score.cmp(&b.score).then(b.total_ms.cmp(&a.total_ms))) {
+                    self.settings.dpi_strategy = best.id.clone();
+                    let _ = self.settings.save(&self.data_dir);
+                    self.log("OK", &format!("автопилот выбрал стратегию: {} ({}/{})", best.name, best.score, best.max_score));
+                }
+                let name = st.strategy.clone().unwrap_or_else(|| self.settings.dpi_strategy.clone());
+                self.status = "connected".into();
+                self.proxy_port = None;
+                self.detail = format!("DPI · zapret · автопилот: {name}");
+                self.log("OK", &format!("подключено: {}", self.detail));
+                Ok(())
+            }
+            Err(e) => {
+                self.stop_engines();
+                self.status = "error".into();
+                self.active_mode.clear();
+                self.error = Some(e.clone());
+                self.detail = "Ошибка автопилота DPI".into();
+                self.log("ERROR", &e);
+                Err(e)
+            }
+        }
+    }
+
     pub fn shutdown(&mut self) {
+        self.stop_tg_inner();
         self.stop_engines();
         self.status = "stopped".into();
         self.active_mode.clear();
@@ -408,6 +599,7 @@ impl Orchestrator {
 
     pub fn snapshot(&mut self) -> RuntimeState {
         self.refresh_dpi_status();
+        self.refresh_tg();
         RuntimeState {
             status: self.status.clone(),
             mode: self.active_mode.clone(),
@@ -426,6 +618,8 @@ impl Orchestrator {
                 .into_iter()
                 .map(|s| ProfileInfo { id: s.id, name: s.name, source: s.source })
                 .collect(),
+            tg: self.tg.clone(),
+            tg_available: self.tg_available,
         }
     }
 }
@@ -456,6 +650,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut o = Orchestrator::new(dir.clone(), paths::runtime_dir());
         assert!(o.run_canaries().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Telegram sidecar toggles independently from the tunnel mode.
+    #[test]
+    fn smoke_tg_start_stop() {
+        if !crate::tgproxy::available(&paths::runtime_dir()) {
+            eprintln!("skip: tg-ws-proxy.exe not staged");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mila-orch-tg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Settings { mode: "awg".into(), dpi_strategy: "default".into(), mihomo_port: free_port(), controller_port: free_port() };
+        s.save(&dir).unwrap();
+
+        let mut o = Orchestrator::new(dir.clone(), paths::runtime_dir());
+        assert!(o.tg_available);
+        assert!(!o.snapshot().tg.running);
+
+        o.set_tg(true).expect("start tg proxy");
+        let mut snap = o.snapshot();
+        assert!(snap.tg.running, "tg must be running after set_tg(true)");
+        assert!(snap.tg.link.starts_with("tg://proxy?server=127.0.0.1&port="));
+        assert!(snap.tg.link.contains("&secret=dd"));
+        let port = snap.tg.port;
+        let mut listening = false;
+        for _ in 0..30 {
+            if crate::tgproxy::port_in_use(port) {
+                listening = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(listening, "tg-ws-proxy did not listen on {port}");
+        // idempotent enable
+        o.set_tg(true).expect("second enable is a no-op");
+        snap = o.snapshot();
+        assert!(snap.tg.running);
+
+        o.set_tg(false).expect("stop tg proxy");
+        snap = o.snapshot();
+        assert!(!snap.tg.running);
+        assert!(snap.tg.link.is_empty());
+        assert!(snap.logs.iter().any(|l| l.contains("Telegram-прокси запущен")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

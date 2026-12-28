@@ -4,13 +4,12 @@ use std::path::PathBuf;
 
 /// Directory with engine binaries (mihomo, zapret, warpscout, tgws).
 pub fn runtime_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("MILA_RUNTIME") {
-        if !p.trim().is_empty() {
+    if let Ok(p) = std::env::var("MILA_RUNTIME")
+        && !p.trim().is_empty() {
             return PathBuf::from(p);
         }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
             let mut anc = dir.to_path_buf();
             for _ in 0..5 {
                 let cand = anc.join("runtime");
@@ -22,17 +21,15 @@ pub fn runtime_dir() -> PathBuf {
                 }
             }
         }
-    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("runtime")
 }
 
 /// User data directory: %APPDATA%/Mila (override with MILA_DATA_DIR).
 pub fn data_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("MILA_DATA_DIR") {
-        if !p.trim().is_empty() {
+    if let Ok(p) = std::env::var("MILA_DATA_DIR")
+        && !p.trim().is_empty() {
             return PathBuf::from(p);
         }
-    }
     let base = std::env::var("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir().join("mila"));

@@ -22,6 +22,28 @@ pub struct DpiJob {
     pub strategy_id: String,
     pub strategy_name: String,
     pub log_path: String,
+    /// Non-empty => autopick mode: helper screens all candidates (one UAC prompt),
+    /// keeps the best strategy running and reports results in `DpiStatus.autopick`.
+    #[serde(default)]
+    pub autopick: Vec<DpiCandidate>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DpiCandidate {
+    pub id: String,
+    pub name: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct AutopickResult {
+    pub id: String,
+    pub name: String,
+    pub score: u32,
+    pub max_score: u32,
+    pub total_ms: u64,
+    pub ok: Vec<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -32,6 +54,8 @@ pub struct DpiStatus {
     pub strategy: Option<String>,
     pub started_at: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub autopick: Vec<AutopickResult>,
 }
 
 pub fn strategies_dir(runtime_dir: &Path) -> PathBuf {
@@ -49,11 +73,10 @@ pub fn load_strategies(runtime_dir: &Path) -> Vec<Strategy> {
             }
             let Ok(text) = std::fs::read_to_string(&p) else { continue };
             let text = text.trim_start_matches('\u{feff}');
-            if let Ok(s) = serde_json::from_str::<Strategy>(text) {
-                if !s.args.is_empty() {
+            if let Ok(s) = serde_json::from_str::<Strategy>(text)
+                && !s.args.is_empty() {
                     out.push(s);
                 }
-            }
         }
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -88,6 +111,25 @@ pub fn build_job(runtime_dir: &Path, data_dir: &Path, strategy: &Strategy) -> Dp
         strategy_id: strategy.id.clone(),
         strategy_name: strategy.name.clone(),
         log_path: crate::paths::logs_dir(data_dir).join("winws.log").to_string_lossy().to_string(),
+        autopick: Vec::new(),
+    }
+}
+
+/// Job that asks the helper to screen every strategy (DPI Autopilot) and keep the best one.
+pub fn build_autopick_job(runtime_dir: &Path, data_dir: &Path, strategies: &[Strategy]) -> DpiJob {
+    let zdir = runtime_dir.join("zapret");
+    DpiJob {
+        exe: zdir.join("winws.exe").to_string_lossy().to_string(),
+        cwd: zdir.to_string_lossy().to_string(),
+        args: Vec::new(),
+        run_dir: crate::paths::run_dir(data_dir).to_string_lossy().to_string(),
+        strategy_id: "autopick".into(),
+        strategy_name: "Автопилот DPI".into(),
+        log_path: crate::paths::logs_dir(data_dir).join("winws.log").to_string_lossy().to_string(),
+        autopick: strategies
+            .iter()
+            .map(|s| DpiCandidate { id: s.id.clone(), name: s.name.clone(), args: resolve_args(&s.args) })
+            .collect(),
     }
 }
 
@@ -145,9 +187,13 @@ pub fn clear_run_files(data_dir: &Path) {
     let _ = std::fs::remove_file(status_path(data_dir));
 }
 
-/// Launches `mila-dpi.exe --parent <pid> --job <job>` elevated via UAC (`runas`).
+/// Launches `mila-dpi.exe --parent <pid> --job <job> --run-dir <dir>` elevated via UAC (`runas`).
+///
+/// The helper treats the job file as untrusted (same-user writable): it pins the
+/// executable to `<runtime>/zapret/winws.exe` and the state dir to `--run-dir`, so a
+/// tampered job file cannot redirect the elevated process to an arbitrary binary/path.
 #[cfg(windows)]
-pub fn launch_elevated(helper_exe: &Path, job_path: &Path, parent_pid: u32) -> Result<(), String> {
+pub fn launch_elevated(helper_exe: &Path, job_path: &Path, parent_pid: u32, run_dir: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -157,7 +203,7 @@ pub fn launch_elevated(helper_exe: &Path, job_path: &Path, parent_pid: u32) -> R
     }
     let exe_w: Vec<u16> = helper_exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let verb_w: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
-    let params = format!("--parent {parent_pid} --job \"{}\"", job_path.display());
+    let params = format!("--parent {parent_pid} --job \"{}\" --run-dir \"{}\"", job_path.display(), run_dir.display());
     let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
     let rc = unsafe {
         ShellExecuteW(std::ptr::null_mut(), verb_w.as_ptr(), exe_w.as_ptr(), params_w.as_ptr(), std::ptr::null(), SW_HIDE)
@@ -170,7 +216,7 @@ pub fn launch_elevated(helper_exe: &Path, job_path: &Path, parent_pid: u32) -> R
 }
 
 #[cfg(not(windows))]
-pub fn launch_elevated(_helper_exe: &Path, _job_path: &Path, _parent_pid: u32) -> Result<(), String> {
+pub fn launch_elevated(_helper_exe: &Path, _job_path: &Path, _parent_pid: u32, _run_dir: &Path) -> Result<(), String> {
     Err("DPI-режим поддерживается только на Windows".into())
 }
 
@@ -208,9 +254,30 @@ mod tests {
         assert!(job.args.iter().any(|a| a.contains("bin\\quic_initial_www_google_com.bin")));
         assert!(job.args.iter().any(|a| a.contains("lists\\list-general.txt")));
         assert!(job.args.iter().any(|a| a == "--wf-udp=443,19294-19344,50000-50100"));
+        assert!(job.autopick.is_empty());
         let p = write_job(&data, &job).unwrap();
         let back: DpiJob = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(back.args, job.args);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn autopick_job_lists_all_staged_strategies() {
+        let rt = crate::paths::runtime_dir();
+        let data = std::env::temp_dir().join(format!("mila-dpi-autopick-test-{}", std::process::id()));
+        let strategies = load_strategies(&rt);
+        let job = build_autopick_job(&rt, &data, &strategies);
+        assert_eq!(job.strategy_id, "autopick");
+        assert_eq!(job.autopick.len(), strategies.len());
+        assert!(job.autopick.iter().any(|c| c.id == "default"));
+        assert!(job.autopick.iter().any(|c| c.id == "alt6"));
+        for c in &job.autopick {
+            assert!(!c.args.is_empty());
+            assert!(c.args.iter().all(|a| !a.contains("{BIN}") && !a.contains("{LISTS}")));
+        }
+        let p = write_job(&data, &job).unwrap();
+        let back: DpiJob = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.autopick.len(), strategies.len());
         let _ = std::fs::remove_dir_all(&data);
     }
 

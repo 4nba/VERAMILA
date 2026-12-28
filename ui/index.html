@@ -47,6 +47,7 @@
 
         <div class="control-actions">
           <button id="btnCanaries" class="btn btn-ghost" disabled>Проверить снова</button>
+          <button id="btnAutopick" class="btn btn-ghost" title="Перебрать стратегии DPI (YouTube/Discord/GitHub) и оставить лучшую. Один запрос UAC.">Автопилот DPI</button>
         </div>
       </div>
 
@@ -66,6 +67,17 @@
 
         <div class="hint">
           Канарейки идут через активный маршрут. В гибриде YouTube и Discord проверяются напрямую (DPI), остальные — через прокси.
+        </div>
+
+        <div class="tg-box">
+          <div class="tg-row">
+            <div>
+              <div class="tg-title">Telegram-прокси <span class="muted small">MTProto WS · tg-ws-proxy-rs</span></div>
+              <div id="tgStatus" class="muted small">остановлен</div>
+            </div>
+            <button id="btnTg" class="btn btn-mini">Включить</button>
+          </div>
+          <code id="tgLink" class="tg-link hidden"></code>
         </div>
       </div>
     </section>
