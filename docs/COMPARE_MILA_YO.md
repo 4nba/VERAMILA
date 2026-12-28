@@ -86,8 +86,9 @@
   (8 эндпоинтов H3/H2) — проверены живыми smoke-тестами (YouTube/Discord/GitHub
   200, MASQUE ~0.44–0.5 с); системный прокси включается/восстанавливается
   автоматически с бэкапом. Опционально — **системный TUN** (Wintun 0.14.1
-  в комплекте, mihomo запускает UAC-хелпер `mila-dpi.exe --tun-job`; конфиг и
-  обработка ошибок проверены, живой адаптер — за пользователем из-за UAC).
+  в комплекте, mihomo запускает UAC-хелпер `mila-dpi.exe --tun-job`; живой тест
+  29.12: адаптер Meta поднят, прямой трафик через TUN — YouTube 200, GitHub 200,
+  Gemini 302, OpenAI 401, egress `RU/ARN warp=on`).
 - **AI-выход проверен вживую**: SNI-proxy (webshift/bezmezhau DoT + TLS-проба +
   `hosts: '+.domain'` + DIRECT) — Gemini 302, OpenAI 401 при egress WARP `RU`.
 - **Обновления**: `engines.json` + проверка последних релизов GitHub + фоновый

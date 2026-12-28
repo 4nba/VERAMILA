@@ -244,6 +244,16 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
     `Start TUN listening error: configure tun interface: Access is denied.`).
     Хелпер теперь читает лог mihomo, ловит эту строку, убивает mihomo и отдаёт
     `state=stopped` с текстом ошибки — GUI не покажет «подключено» без TUN;
+  - **гонка старта (найдена на живом тесте 29.12)**: контроллер и mixed-порт
+    открываются на ~3 с раньше Wintun-адаптера; канарейки, запущенные в это
+    окно, падали с `os error 10053`. Теперь хелпер пишет `state=starting` до
+    маркера `[TUN] Tun adapter listening at:` в логе mihomo (fallback — 12 с без
+    ошибок), а GUI ждёт `running` и только потом запускает канарейки;
+  - **живой тест 29.12 (WARP AWG + TUN, UAC)**: адаптер `Meta` поднят, маршрут
+    `0.0.0.0/0 → 198.18.0.2`, трафик `browser.exe`/`Telegram.exe` идёт через
+    `WARP-AUTO[WARP-AWG-5]`, `vk.ru` — `DIRECT`; curl напрямую (через TUN, без
+    прокси): YouTube 200, GitHub 200, Gemini 302, OpenAI 401, egress
+    `loc=RU colo=ARN warp=on`;
   - в гибриде с TUN будет два запроса UAC (TUN-хелпер и DPI-хелпер).
 - **Трей и close-to-tray**: иконка в трее («Открыть Mila» / «Выход»), двойной
   клик открывает окно; крестик сворачивает в трей (проверено `WM_CLOSE`:
@@ -285,5 +295,5 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
   `settings::*`), clippy чисто; не-elevated прогон `mila-dpi.exe --tun-job`:
   ошибка TUN в логе поймана, mihomo убит, статус `stopped` с ошибкой, `tun.pid`
   удалён; job-файл с конфигом вне `cache` отвергнут (`state=error`).
-  Живой TUN (с кликом UAC) остаётся за пользователем: в этой сессии нет прав
-  администратора, поэтому адаптер Wintun создать нельзя.
+  Живой TUN с кликом UAC пользователь выполнил 29.12: адаптер поднят, трафик идёт
+  через Wintun (см. выше); найденная при этом гонка старта исправлена.

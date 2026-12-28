@@ -469,20 +469,24 @@ fn run_tun_mode(parent_pid: u32, job_path: &Path, cli_run_dir: &Path) -> i32 {
         Err(e) => return fail(&run_dir, format!("не удалось запустить mihomo (TUN): {e}")),
     };
     let mihomo_pid = child.id();
+    let spawned_at = std::time::Instant::now();
+    // `starting` until mihomo actually reports the Wintun adapter: the controller and
+    // mixed port open ~3 s before the adapter/route is ready, and the GUI must not run
+    // canaries (or declare "connected") during that window.
     write_tun_status(
         &run_dir,
         &TunStatus {
-            state: "running".into(),
+            state: "starting".into(),
             helper_pid: Some(my_pid),
             mihomo_pid: Some(mihomo_pid),
-            started_at: Some(started_at),
+            started_at: Some(started_at.clone()),
             error: None,
         },
     );
     log_tun(&run_dir, &format!("mihomo TUN started pid={mihomo_pid} config={}", cfg_canon.display()));
 
     let mut error: Option<String> = None;
-    let mut tun_up_logged = false;
+    let mut tun_up = false;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -514,10 +518,41 @@ fn run_tun_mode(parent_pid: u32, job_path: &Path, cli_run_dir: &Path) -> i32 {
                 let _ = child.wait();
                 break;
             }
-            if !tun_up_logged && text.contains("Tun adapter listening at:") {
-                tun_up_logged = true;
-                log_tun(&run_dir, "TUN adapter is up (log marker)");
+            if !tun_up && text.contains("Tun adapter listening at:") {
+                tun_up = true;
+                let line = text
+                    .lines()
+                    .find(|l| l.contains("Tun adapter listening at:"))
+                    .unwrap_or("Tun adapter listening")
+                    .trim();
+                log_tun(&run_dir, &format!("TUN adapter is up (log marker): {}", line.chars().take(220).collect::<String>()));
+                write_tun_status(
+                    &run_dir,
+                    &TunStatus {
+                        state: "running".into(),
+                        helper_pid: Some(my_pid),
+                        mihomo_pid: Some(mihomo_pid),
+                        started_at: Some(started_at.clone()),
+                        error: None,
+                    },
+                );
             }
+        }
+        // Fallback for future mihomo builds that reword the success log line: if there is
+        // no TUN error and mihomo is still alive after 12 s, treat the adapter as up.
+        if !tun_up && spawned_at.elapsed() >= Duration::from_secs(12) {
+            tun_up = true;
+            log_tun(&run_dir, "no TUN log marker after 12 s, mihomo alive — treating TUN as running");
+            write_tun_status(
+                &run_dir,
+                &TunStatus {
+                    state: "running".into(),
+                    helper_pid: Some(my_pid),
+                    mihomo_pid: Some(mihomo_pid),
+                    started_at: Some(started_at.clone()),
+                    error: None,
+                },
+            );
         }
         if run_dir.join("tun.stop").exists() {
             log_tun(&run_dir, "stop requested by GUI");

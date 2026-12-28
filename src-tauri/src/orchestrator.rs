@@ -237,21 +237,13 @@ impl Orchestrator {
                 std::thread::sleep(Duration::from_millis(250));
                 let st = tun::read_status(&self.data_dir);
                 match st.state.as_str() {
+                    // The helper reports `starting` until mihomo logs that the Wintun adapter
+                    // is listening (controller/mixed port open ~3 s earlier). Only then is the
+                    // route usable — canaries must not run during `starting`.
                     "running" => {
                         if mihomo::wait_ready(cport, Duration::from_millis(900)).is_ok() {
-                            // mihomo opens the controller before/while creating the Wintun adapter:
-                            // give the helper time to detect a TUN setup error in the mihomo log and
-                            // require the helper + mihomo to still be alive after the grace period.
-                            std::thread::sleep(Duration::from_millis(2000));
-                            let st2 = tun::read_status(&self.data_dir);
-                            if st2.state == "running" {
-                                ready = true;
-                                break;
-                            }
-                            let tail = mihomo::tail_log(&log_path, 700);
-                            let msg = st2.error.unwrap_or_else(|| "mihomo TUN завершился при настройке адаптера".into());
-                            tun::request_stop(&self.data_dir);
-                            return Err(format!("{msg}. Лог TUN: {tail}"));
+                            ready = true;
+                            break;
                         }
                     }
                     "error" => {

@@ -25,7 +25,7 @@ pub struct TunJob {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct TunStatus {
-    /// running | stopped | error
+    /// starting (mihomo spawned, Wintun adapter not up yet) | running | stopped | error
     pub state: String,
     pub helper_pid: Option<u32>,
     pub mihomo_pid: Option<u32>,
@@ -82,7 +82,7 @@ pub fn read_status(data_dir: &Path) -> TunStatus {
         st.state = "stopped".into();
     }
     // Same convention as the DPI helper: a missing pid file means the helper is gone.
-    if st.state == "running" && !pid_path(data_dir).is_file() {
+    if (st.state == "running" || st.state == "starting") && !pid_path(data_dir).is_file() {
         st.state = "stopped".into();
         st.helper_pid = None;
         st.mihomo_pid = None;
@@ -161,6 +161,16 @@ mod tests {
         std::fs::write(pid_path(&data), "11").unwrap();
         assert_eq!(read_status(&data).state, "running");
         assert_eq!(read_status(&data).mihomo_pid, Some(22));
+        // `starting` (adapter not up yet) is also invalidated when the helper disappears.
+        std::fs::write(
+            status_path(&data),
+            r#"{"state":"starting","helper_pid":11,"mihomo_pid":22,"started_at":"12:00:00","error":null}"#,
+        )
+        .unwrap();
+        assert_eq!(read_status(&data).state, "starting");
+        std::fs::remove_file(pid_path(&data)).unwrap();
+        assert_eq!(read_status(&data).state, "stopped", "starting without pid => helper gone");
+        std::fs::write(pid_path(&data), "11").unwrap();
 
         request_stop(&data);
         assert!(stop_path(&data).is_file());
