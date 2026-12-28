@@ -90,10 +90,7 @@ pub fn is_usable_proxy_ip(ip: Ipv4Addr) -> bool {
         (104, 197),
         (104, 198),
     ];
-    if GOOGLE_PREFIXES.iter().any(|(a, b)| o[0] == *a && o[1] == *b) {
-        return false;
-    }
-    true
+    !GOOGLE_PREFIXES.iter().any(|(a, b)| o[0] == *a && o[1] == *b)
 }
 
 fn build_query(domain: &str) -> Vec<u8> {

@@ -99,11 +99,14 @@ pub fn check_updates(runtime_dir: &Path) -> Result<Vec<EngineUpdate>, String> {
     for (engine, repo, hints) in SOURCES {
         let current = installed_version(&inst, engine).to_string();
         let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        // Errors are flattened to String early: `ureq::Error` is a large enum and returning it
+        // from a closure trips clippy::result_large_err on newer toolchains.
         let resp = agent
             .get(&url)
             .set("Accept", "application/vnd.github+json")
             .call()
-            .and_then(|r| r.into_string().map_err(ureq::Error::from));
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.into_string().map_err(|e| e.to_string()));
         let body = match resp {
             Ok(b) => b,
             Err(e) => {
