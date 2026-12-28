@@ -29,7 +29,7 @@ Copy-Item -LiteralPath (Join-Path $rel 'mila.exe') -Destination $dist -Force
 Copy-Item -LiteralPath (Join-Path $rel 'mila-dpi.exe') -Destination $dist -Force
 Copy-Item -LiteralPath $runtime -Destination (Join-Path $dist 'runtime') -Recurse -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $dist 'scripts') | Out-Null
-foreach ($s in 'prepare-runtime.ps1', 'fetch-runtime.ps1', 'bootstrap-warp.ps1', 'make-dist.ps1') {
+foreach ($s in 'prepare-runtime.ps1', 'fetch-runtime.ps1', 'bootstrap-warp.ps1', 'make-dist.ps1', 'install.ps1', 'uninstall.ps1') {
   Copy-Item -LiteralPath (Join-Path $root "scripts\$s") -Destination (Join-Path $dist 'scripts') -Force
 }
 Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination $dist -Force
@@ -39,7 +39,14 @@ Mila $Version — портативная сборка для Windows 10/11 x64
 ========================================================
 
 Запуск: mila.exe (установка не требуется). Для режима DPI Windows покажет один
-запрос UAC (WinDivert требует прав администратора).
+запрос UAC (WinDivert требует прав администратора). Кнопка «X» сворачивает окно в
+трей (выход — правый клик по иконке в трее -> «Выход»).
+
+Установка в пользовательский каталог (необязательно, без прав администратора):
+  powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+  (копирует в %LOCALAPPDATA%\Programs\Mila, создаёт ярлык в меню «Пуск»;
+   -DesktopDir "$env:USERPROFILE\Desktop" — ещё и ярлык на рабочем столе;
+   -Autostart — автозапуск при входе в Windows. Удаление: scripts\uninstall.ps1)
 
 Что работает сразу:
   * DPI (zapret winws + WinDivert) и «Автопилот DPI»;

@@ -180,6 +180,8 @@ fn build_engine_config(
     root.insert(s("allow-lan"), Value::Bool(false));
     root.insert(s("bind-address"), s("127.0.0.1"));
     root.insert(s("mode"), s("rule"));
+    // Needed for user PROCESS-NAME rules: mihomo resolves the local process of proxied connections.
+    root.insert(s("find-process-mode"), s("strict"));
     root.insert(s("log-level"), s("info"));
     root.insert(s("ipv6"), Value::Bool(false));
     root.insert(s("unified-delay"), Value::Bool(true));
@@ -283,15 +285,22 @@ fn build_engine_config(
 
     // Rules.
     let ai_target = if relay.is_some() { "AI-EXIT" } else { main_group };
-    let mut rules: Vec<Value> = vec![
-        s("PROCESS-NAME,warpscout.exe,DIRECT"),
+    let mut rules: Vec<Value> = vec![s("PROCESS-NAME,warpscout.exe,DIRECT")];
+    // User per-app routing: PROCESS-NAME rules have the highest priority after warpscout.
+    for p in &settings.proxy_processes {
+        rules.push(s(&format!("PROCESS-NAME,{p},{main_group}")));
+    }
+    for p in &settings.direct_processes {
+        rules.push(s(&format!("PROCESS-NAME,{p},DIRECT")));
+    }
+    rules.extend([
         s("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"),
         s("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"),
         s("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"),
         s("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"),
         s("IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"),
         s("DOMAIN-SUFFIX,local,DIRECT"),
-    ];
+    ]);
     // AI SNI-proxy: domains with a validated proxy IP go DIRECT to that IP (via `hosts:`),
     // bypassing WARP/relays entirely — the proxy exits from a non-RU country.
     for (domain, _ip) in ai_sni {
@@ -508,6 +517,24 @@ mod tests {
             assert!(out.status.success(), "mihomo -t failed (relay={}): {stdout}\n{stderr}", relay_opt.is_some());
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn user_process_rules_are_emitted_before_domain_rules() {
+        let settings = Settings {
+            proxy_processes: vec!["Telegram.exe".into()],
+            direct_processes: vec!["qbittorrent.exe".into()],
+            ..Settings::default()
+        };
+        let yaml = build_config(&settings, &sample_proxies(), None).unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(doc["find-process-mode"].as_str(), Some("strict"));
+        let rules: Vec<&str> = doc["rules"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let ws = rules.iter().position(|r| *r == "PROCESS-NAME,warpscout.exe,DIRECT").unwrap();
+        let tel = rules.iter().position(|r| *r == "PROCESS-NAME,Telegram.exe,WARP-AUTO").expect("proxy process rule");
+        let qb = rules.iter().position(|r| *r == "PROCESS-NAME,qbittorrent.exe,DIRECT").expect("direct process rule");
+        let cidr = rules.iter().position(|r| *r == "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve").unwrap();
+        assert!(ws < tel && tel < qb && qb < cidr, "process rule order: {rules:?}");
     }
 
     #[test]

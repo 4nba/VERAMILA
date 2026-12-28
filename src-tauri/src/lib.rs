@@ -22,6 +22,7 @@ pub mod sysproxy;
 pub mod tgproxy;
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use orchestrator::{Orchestrator, RuntimeState};
 use settings::Settings;
@@ -138,6 +139,17 @@ async fn update_engines(app: tauri::AppHandle) -> Result<RuntimeState, String> {
     .map_err(|e| format!("update engines task failed: {e}"))?
 }
 
+/// True once the tray icon has been created — only then the close button hides to tray.
+static TRAY_READY: AtomicBool = AtomicBool::new(false);
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
 pub fn run() {
     let data_dir = paths::data_dir();
     let runtime_dir = paths::runtime_dir();
@@ -146,11 +158,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             // Second launch: bring the existing window to front instead of fighting over ports/files.
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
+            show_main(app);
         }))
         .manage(AppState(Mutex::new(orch)))
         .invoke_handler(tauri::generate_handler![
@@ -164,13 +172,65 @@ pub fn run() {
             check_updates,
             update_engines
         ])
+        .setup(|app| {
+            // --- system tray: "Открыть Mila" / "Выход"; close button hides to tray ---
+            use tauri::menu::{Menu, MenuItem};
+            use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
+            let show_i = MenuItem::with_id(app, "show", "Открыть Mila", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
+            let mut tray = TrayIconBuilder::with_id("mila-tray")
+                .menu(&menu)
+                .tooltip("Mila — DPI · WARP AWG · MASQUE")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => show_main(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } = event {
+                        show_main(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            match tray.build(app) {
+                Ok(_) => TRAY_READY.store(true, Ordering::Release),
+                Err(e) => eprintln!("tray init failed: {e}"),
+            }
+
+            // --- background engine update check (at most once per 24h, off the UI thread) ---
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                if let Some(state) = handle.try_state::<AppState>()
+                    && let Ok(mut o) = state.0.lock()
+                {
+                    o.auto_check_updates_if_due();
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Close button hides the window to tray (when the tray exists) instead of quitting.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && window.label() == "main"
+                && TRAY_READY.load(Ordering::Acquire)
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .build(tauri::generate_context!())
         .expect("error while building Mila")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event
                 && let Some(state) = app_handle.try_state::<AppState>()
-                    && let Ok(mut o) = state.0.lock() {
-                        o.shutdown();
-                    }
+                && let Ok(mut o) = state.0.lock()
+            {
+                o.shutdown();
+            }
         });
 }

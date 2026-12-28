@@ -5,7 +5,7 @@ use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -749,6 +749,40 @@ impl Orchestrator {
         }
     }
 
+    /// Background update check, at most once per 24 h (called from the startup thread).
+    /// Returns true when a check was actually performed.
+    pub fn auto_check_updates_if_due(&mut self) -> bool {
+        const INTERVAL_SECS: u64 = 24 * 3600;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let path = paths::cache_dir(&self.data_dir).join("update-check.json");
+        let last = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}').trim()).ok())
+            .and_then(|v| v.get("checked_at").and_then(|x| x.as_u64()))
+            .unwrap_or(0);
+        if now.saturating_sub(last) < INTERVAL_SECS {
+            return false;
+        }
+        let _ = std::fs::create_dir_all(paths::cache_dir(&self.data_dir));
+        let _ = std::fs::write(&path, serde_json::json!({ "checked_at": now }).to_string());
+        match crate::engines::check_updates(&self.runtime_dir) {
+            Ok(list) => {
+                let avail: Vec<String> = list
+                    .iter()
+                    .filter(|u| u.update_available)
+                    .map(|u| format!("{} {}→{}", u.engine, u.installed, u.latest))
+                    .collect();
+                if avail.is_empty() {
+                    self.log("INFO", "автопроверка обновлений (раз в сутки): движки актуальны");
+                } else {
+                    self.log("OK", &format!("автопроверка обновлений (раз в сутки): доступны {}", avail.join(", ")));
+                }
+            }
+            Err(e) => self.log("WARN", &format!("автопроверка обновлений не удалась: {e}")),
+        }
+        true
+    }
+
     pub fn shutdown(&mut self) {
         self.stop_tg_inner();
         self.stop_engines();
@@ -790,6 +824,27 @@ mod tests {
     fn free_port() -> u16 {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         l.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn auto_update_check_runs_once_per_day() {
+        let dir = std::env::temp_dir().join(format!("mila-orch-autoupd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut o = Orchestrator::new(dir.clone(), paths::runtime_dir());
+        // First call in a fresh data dir performs the check (live GitHub API; logged either way).
+        assert!(o.auto_check_updates_if_due(), "first check must run");
+        assert!(
+            o.logs.iter().any(|l| l.contains("автопроверка обновлений")),
+            "logs: {:?}",
+            o.logs.iter().rev().take(5).collect::<Vec<_>>()
+        );
+        // Second call within 24h is a no-op.
+        assert!(!o.auto_check_updates_if_due(), "second check within a day must be skipped");
+        // Backdate the marker → check runs again.
+        let marker = paths::cache_dir(&dir).join("update-check.json");
+        std::fs::write(&marker, "{\"checked_at\":1}").unwrap();
+        assert!(o.auto_check_updates_if_due(), "stale marker must trigger a new check");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

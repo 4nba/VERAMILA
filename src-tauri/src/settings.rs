@@ -26,6 +26,12 @@ pub struct Settings {
     /// Launch Mila at Windows logon (HKCU\...\Run value "Mila").
     #[serde(default)]
     pub autostart: bool,
+    /// User processes forced through the tunnel (PROCESS-NAME,<exe>,<main group>).
+    #[serde(default)]
+    pub proxy_processes: Vec<String>,
+    /// User processes forced DIRECT (PROCESS-NAME,<exe>,DIRECT).
+    #[serde(default)]
+    pub direct_processes: Vec<String>,
 }
 
 pub const DEFAULT_MASQUE_SNI: &str = "www.apple.com";
@@ -41,8 +47,42 @@ impl Default for Settings {
             proxy_domains: Vec::new(),
             direct_domains: Vec::new(),
             autostart: false,
+            proxy_processes: Vec::new(),
+            direct_processes: Vec::new(),
         }
     }
+}
+
+/// Normalizes process names for mihomo `PROCESS-NAME` rules: strips folders/quotes,
+/// appends `.exe` when missing, rejects commas/control chars and non-`.exe` names,
+/// deduplicates case-insensitively and caps at 100 entries.
+pub fn sanitize_processes(input: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in input {
+        let mut s = raw.trim().trim_matches('"').to_string();
+        if s.is_empty() {
+            continue;
+        }
+        if let Some(idx) = s.rfind(['\\', '/']) {
+            s = s[idx + 1..].to_string();
+        }
+        if s.is_empty() || s.len() > 120 || s.chars().any(|c| c == ',' || c.is_control()) {
+            continue;
+        }
+        if !s.contains('.') {
+            s.push_str(".exe");
+        }
+        if !s.to_ascii_lowercase().ends_with(".exe") {
+            continue;
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+            out.push(s);
+            if out.len() >= 100 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Normalizes a user domain list: lowercase, strips wildcards/schemes/paths, validates charset,
@@ -131,6 +171,8 @@ impl Settings {
         }
         self.proxy_domains = sanitize_domains(&self.proxy_domains);
         self.direct_domains = sanitize_domains(&self.direct_domains);
+        self.proxy_processes = sanitize_processes(&self.proxy_processes);
+        self.direct_processes = sanitize_processes(&self.direct_processes);
         self
     }
 }
@@ -138,6 +180,23 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_process_lists() {
+        let got = sanitize_processes(&[
+            "  \"C:\\Program Files\\Telegram Desktop\\Telegram.exe\" ".into(),
+            "chrome".into(),
+            "Telegram.exe".into(),
+            "bad,name.exe".into(),
+            "notexe.txt".into(),
+            "  ".into(),
+            "my app".into(),
+            "TELEGRAM.EXE".into(),
+        ]);
+        assert_eq!(got, vec!["Telegram.exe", "chrome.exe", "my app.exe"]);
+        let many: Vec<String> = (0..150).map(|i| format!("app{i}")).collect();
+        assert_eq!(sanitize_processes(&many).len(), 100);
+    }
 
     #[test]
     fn sanitize_domain_lists() {
@@ -174,6 +233,8 @@ mod tests {
             proxy_domains: vec!["*.Foo.com".into(), "bad!".into()],
             direct_domains: vec!["https://Bar.org/x".into()],
             autostart: true,
+            proxy_processes: vec!["Telegram".into(), "C:\\Apps\\chrome.exe".into()],
+            direct_processes: vec!["qBitTorrent".into()],
         };
         let fixed = bad.sanitize();
         assert_eq!(fixed.mode, "awg");
@@ -182,6 +243,8 @@ mod tests {
         assert_eq!(fixed.masque_sni, "www.apple.com");
         assert_eq!(fixed.proxy_domains, vec!["foo.com"]);
         assert_eq!(fixed.direct_domains, vec!["bar.org"]);
+        assert_eq!(fixed.proxy_processes, vec!["Telegram.exe", "chrome.exe"]);
+        assert_eq!(fixed.direct_processes, vec!["qBitTorrent.exe"]);
         let good = Settings { masque_sni: " 4PDA.to ".into(), ..Settings::default() }.sanitize();
         assert_eq!(good.masque_sni, "4pda.to");
     }
@@ -199,6 +262,8 @@ mod tests {
             proxy_domains: vec!["example.com".into()],
             direct_domains: vec!["direct.example".into()],
             autostart: true,
+            proxy_processes: vec!["Telegram.exe".into()],
+            direct_processes: vec!["qbittorrent.exe".into()],
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);

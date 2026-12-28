@@ -62,6 +62,8 @@
     $('#setMasqueSni').value = data.settings.masque_sni || 'www.apple.com';
     $('#setProxyDomains').value = (data.settings.proxy_domains || []).join('\n');
     $('#setDirectDomains').value = (data.settings.direct_domains || []).join('\n');
+    $('#setProxyApps').value = (data.settings.proxy_processes || []).join('\n');
+    $('#setDirectApps').value = (data.settings.direct_processes || []).join('\n');
     $('#setAutostart').checked = !!data.settings.autostart;
     if (MODES.some((m) => m.id === data.settings.mode && !m.soon)) {
       selectedMode = data.settings.mode;
@@ -318,6 +320,14 @@
       .filter(Boolean);
   }
 
+  function parseAppList(text) {
+    // Process names may contain spaces ("my app.exe"), so split only on lines/commas/semicolons.
+    return String(text || '')
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
   async function onCheckUpdatesClick() {
     if (busy || !data) return;
     busy = true;
@@ -361,6 +371,8 @@
       masque_sni: ($('#setMasqueSni').value || '').trim() || data.settings.masque_sni,
       proxy_domains: parseDomainList($('#setProxyDomains').value),
       direct_domains: parseDomainList($('#setDirectDomains').value),
+      proxy_processes: parseAppList($('#setProxyApps').value),
+      direct_processes: parseAppList($('#setDirectApps').value),
       autostart: !!$('#setAutostart').checked,
     };
     const btn = $('#btnSave');
