@@ -204,11 +204,37 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// Resolves AI SNI-proxy entries (cached, validated by TLS handshake) for mihomo `hosts:`.
+    fn resolve_ai_sni(&mut self) -> Vec<(String, String)> {
+        self.log("INFO", "AI SNI-proxy: проверяю выходы для AI-доменов…");
+        let cache = crate::ai_exit::ensure_ai_exit(&self.data_dir, false);
+        let pairs: Vec<(String, String)> = cache.entries.iter().map(|e| (e.domain.clone(), e.ip.clone())).collect();
+        if let Some(first) = cache.entries.first() {
+            let mut sources: Vec<&str> = cache.entries.iter().map(|e| e.source.as_str()).collect();
+            sources.sort_unstable();
+            sources.dedup();
+            self.log(
+                "OK",
+                &format!(
+                    "AI SNI-proxy: {} доменов → {} ({}){}",
+                    cache.entries.len(),
+                    first.ip,
+                    sources.join("+"),
+                    if cache.note.is_empty() { String::new() } else { format!(" · {}", cache.note) }
+                ),
+            );
+        } else {
+            self.log("WARN", &format!("AI SNI-proxy недоступен: {}", cache.note));
+        }
+        pairs
+    }
+
     fn start_mihomo(&mut self) -> Result<(), String> {
         let n = profile::ensure_warp_profile(&self.data_dir)?;
         let proxies = profile::load_proxies(&self.data_dir)?;
         let relay = profile::ensure_relay_provider(&self.data_dir);
-        let cfg = mihomo::write_config(&self.data_dir, &self.settings, &proxies, relay.as_deref())?;
+        let ai_sni = self.resolve_ai_sni();
+        let cfg = mihomo::write_config(&self.data_dir, &self.settings, &proxies, relay.as_deref(), &ai_sni)?;
         self.log(
             "INFO",
             &format!("WARP AWG: {n} прокси, AI-релеи: {}", if relay.is_some() { "да" } else { "нет" }),
@@ -219,7 +245,8 @@ impl Orchestrator {
     fn start_masque(&mut self) -> Result<(), String> {
         let acct = profile::ensure_masque_account(&self.data_dir)?;
         let relay = profile::ensure_relay_provider(&self.data_dir);
-        let cfg = mihomo::write_masque_config(&self.data_dir, &self.settings, &acct, relay.as_deref())?;
+        let ai_sni = self.resolve_ai_sni();
+        let cfg = mihomo::write_masque_config(&self.data_dir, &self.settings, &acct, relay.as_deref(), &ai_sni)?;
         self.log(
             "INFO",
             &format!(
@@ -828,6 +855,10 @@ mod tests {
         assert!(snap.egress.as_ref().map(|e| !e.error.is_empty() || !e.loc.is_empty()).unwrap_or(false));
         assert!(snap.canaries.iter().any(|c| c.ok), "at least one MASQUE canary must pass: {:?}", snap.canaries);
         assert!(snap.logs.iter().any(|l| l.contains("WARP MASQUE")));
+        let gem = snap.canaries.iter().find(|c| c.id == "gemini").expect("gemini canary");
+        let oai = snap.canaries.iter().find(|c| c.id == "openai").expect("openai canary");
+        assert!(gem.ok, "gemini must pass via AI SNI-proxy (masque): {gem:?}");
+        assert!(oai.ok, "openai must pass via AI SNI-proxy (masque): {oai:?}");
 
         o.disconnect();
         assert_eq!(o.status, "stopped");
@@ -980,6 +1011,13 @@ mod tests {
         println!("egress: {:?}", snap.egress);
         assert!(snap.egress.as_ref().map(|e| !e.error.is_empty() || !e.loc.is_empty()).unwrap_or(false));
         assert!(snap.logs.iter().any(|l| l.contains("канарейка")));
+        // AI SNI-proxy end-to-end: Gemini (302, no redirect follow) and OpenAI (401) must pass
+        // through mihomo hosts overrides, despite WARP egress = RU.
+        let gem = snap.canaries.iter().find(|c| c.id == "gemini").expect("gemini canary");
+        let oai = snap.canaries.iter().find(|c| c.id == "openai").expect("openai canary");
+        assert!(gem.ok, "gemini must pass via AI SNI-proxy: {gem:?}");
+        assert!(oai.ok, "openai must pass via AI SNI-proxy: {oai:?}");
+        assert!(snap.logs.iter().any(|l| l.contains("AI SNI-proxy")), "AI SNI-proxy log line expected");
 
         o.disconnect();
         assert_eq!(o.status, "stopped");

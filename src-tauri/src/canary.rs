@@ -31,6 +31,10 @@ struct Spec {
     name: &'static str,
     url: &'static str,
     accept: fn(u16) -> bool,
+    /// Follow HTTP redirects? Gemini is probed without redirects: a 302 from
+    /// gemini.google.com means the SNI-proxy route works (the redirect may lead to
+    /// Google's "unusual traffic" captcha page, which returns 429 and is not a geo-block).
+    follow_redirects: bool,
 }
 
 fn accept_2xx_3xx(c: u16) -> bool {
@@ -42,19 +46,24 @@ fn accept_openai(c: u16) -> bool {
 }
 
 const SPECS: &[Spec] = &[
-    Spec { id: "gemini", name: "Gemini", url: "https://gemini.google.com/", accept: accept_2xx_3xx },
-    Spec { id: "openai", name: "OpenAI API", url: "https://api.openai.com/v1/models", accept: accept_openai },
-    Spec { id: "youtube", name: "YouTube", url: "https://www.youtube.com/", accept: accept_2xx_3xx },
-    Spec { id: "discord", name: "Discord", url: "https://discord.com/", accept: accept_2xx_3xx },
-    Spec { id: "github", name: "GitHub", url: "https://github.com/", accept: accept_2xx_3xx },
+    Spec { id: "gemini", name: "Gemini", url: "https://gemini.google.com/", accept: accept_2xx_3xx, follow_redirects: false },
+    Spec { id: "openai", name: "OpenAI API", url: "https://api.openai.com/v1/models", accept: accept_openai, follow_redirects: true },
+    Spec { id: "youtube", name: "YouTube", url: "https://www.youtube.com/", accept: accept_2xx_3xx, follow_redirects: true },
+    Spec { id: "discord", name: "Discord", url: "https://discord.com/", accept: accept_2xx_3xx, follow_redirects: true },
+    Spec { id: "github", name: "GitHub", url: "https://github.com/", accept: accept_2xx_3xx, follow_redirects: true },
 ];
 
 pub fn probe_ids() -> Vec<&'static str> {
     SPECS.iter().map(|s| s.id).collect()
 }
 
-fn make_agent(proxy_port: Option<u16>) -> Result<ureq::Agent, String> {
+fn make_agent(proxy_port: Option<u16>, follow_redirects: bool) -> Result<ureq::Agent, String> {
     let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).user_agent("Mila/0.1 (Windows)");
+    if !follow_redirects {
+        // Gemini: a 302 from gemini.google.com means the route works; following it leads to
+        // Google's anti-bot "unusual traffic" page (429), which is not a geo-block.
+        b = b.redirects(0);
+    }
     if let Some(port) = proxy_port {
         let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
         b = b.proxy(proxy);
@@ -64,9 +73,36 @@ fn make_agent(proxy_port: Option<u16>) -> Result<ureq::Agent, String> {
 
 fn probe_once(agent: &ureq::Agent, url: &str) -> (Option<u16>, String) {
     match agent.get(url).call() {
-        Ok(resp) => (Some(resp.status()), String::new()),
+        Ok(resp) => {
+            let code = resp.status();
+            let note = if (300..400).contains(&code) { format!("HTTP {code} (redirect)") } else { String::new() };
+            (Some(code), note)
+        }
         Err(ureq::Error::Status(code, _)) => (Some(code), format!("HTTP {code}")),
         Err(ureq::Error::Transport(t)) => (None, t.to_string()),
+    }
+}
+
+/// Four agents: direct/proxy × follow/no-redirect. All are cheap clones (Arc inside ureq).
+fn agents_for(proxy_port: Option<u16>) -> Result<(ureq::Agent, ureq::Agent, ureq::Agent, ureq::Agent), String> {
+    let direct_follow = make_agent(None, true)?;
+    let direct_plain = make_agent(None, false)?;
+    match proxy_port {
+        Some(p) => Ok((direct_follow, direct_plain, make_agent(Some(p), true)?, make_agent(Some(p), false)?)),
+        None => Ok((direct_follow.clone(), direct_plain.clone(), direct_follow, direct_plain)),
+    }
+}
+
+fn pick_agent(
+    agents: &(ureq::Agent, ureq::Agent, ureq::Agent, ureq::Agent),
+    use_proxy: bool,
+    follow_redirects: bool,
+) -> ureq::Agent {
+    match (use_proxy, follow_redirects) {
+        (false, true) => agents.0.clone(),
+        (false, false) => agents.1.clone(),
+        (true, true) => agents.2.clone(),
+        (true, false) => agents.3.clone(),
     }
 }
 
@@ -83,16 +119,11 @@ pub fn probe(agent: &ureq::Agent, id: &str, name: &str, url: &str, via: &str, ac
 /// - `direct_ids`: ids forced to go direct even when a proxy is configured (Hybrid mode:
 ///   YouTube/Discord must validate the DPI bypass, AI services validate the tunnel exit).
 pub fn run_suite(proxy_port: Option<u16>, direct_ids: &[String]) -> Result<Vec<CanaryResult>, String> {
-    let direct_agent = make_agent(None)?;
-    let proxy_agent = match proxy_port {
-        Some(p) => Some(make_agent(Some(p))?),
-        None => None,
-    };
-
+    let agents = agents_for(proxy_port)?;
     let mut handles = Vec::new();
     for spec in SPECS {
-        let via_direct = proxy_agent.is_none() || direct_ids.iter().any(|d| d == spec.id);
-        let agent = if via_direct { direct_agent.clone() } else { proxy_agent.clone().expect("proxy agent") };
+        let via_direct = proxy_port.is_none() || direct_ids.iter().any(|d| d == spec.id);
+        let agent = pick_agent(&agents, !via_direct, spec.follow_redirects);
         let via = if via_direct { "direct" } else { "proxy" };
         let (id, name, url, accept) = (spec.id, spec.name, spec.url, spec.accept);
         handles.push(std::thread::spawn(move || probe(&agent, id, name, url, via, accept)));
@@ -107,20 +138,15 @@ pub fn run_suite(proxy_port: Option<u16>, direct_ids: &[String]) -> Result<Vec<C
 
 /// Runs only the selected probe ids in parallel (used by the DPI autopilot scoring).
 pub fn run_selected(proxy_port: Option<u16>, ids: &[&str]) -> Result<Vec<CanaryResult>, String> {
-    let direct_agent = make_agent(None)?;
-    let proxy_agent = match proxy_port {
-        Some(p) => Some(make_agent(Some(p))?),
-        None => None,
-    };
+    let agents = agents_for(proxy_port)?;
     let mut handles = Vec::new();
     for spec in SPECS {
         if !ids.contains(&spec.id) {
             continue;
         }
-        let (agent, via) = match &proxy_agent {
-            Some(a) => (a.clone(), "proxy"),
-            None => (direct_agent.clone(), "direct"),
-        };
+        let use_proxy = proxy_port.is_some();
+        let agent = pick_agent(&agents, use_proxy, spec.follow_redirects);
+        let via = if use_proxy { "proxy" } else { "direct" };
         let (id, name, url, accept) = (spec.id, spec.name, spec.url, spec.accept);
         handles.push(std::thread::spawn(move || probe(&agent, id, name, url, via, accept)));
     }
@@ -149,7 +175,7 @@ pub fn parse_trace(text: &str) -> Egress {
 
 /// Fetches `https://www.cloudflare.com/cdn-cgi/trace` through the given route.
 pub fn check_egress(proxy_port: Option<u16>) -> Egress {
-    let agent = match make_agent(proxy_port) {
+    let agent = match make_agent(proxy_port, true) {
         Ok(a) => a,
         Err(err) => return Egress { error: err, ..Default::default() },
     };

@@ -127,4 +127,6 @@ warpscout через GitHub API, tg-ws-proxy-rs скачивается по за
 - [x] поддержка zapret2/winws2 (Flowseal 2.x): парсер + рантайм + хелпер (по умолчанию
       комплект на 1.10.4; переключение `-ZapretVersion 2.0.0`, живой DPI-тест — за пользователем)
 - [x] обновление движков по кнопке до последних совместимых версий (`fetch-runtime.ps1 -Latest`)
-- [ ] живой AI-выход (upc-релеи сейчас недоступны)
+- [x] живой AI-выход без VPN: SNI-proxy через DoT (webshift + fallback bezmezhau),
+      mihomo `hosts` `+.domain` + `DIRECT`, TLS-валидация прокси, кэш `ai-exit.json`;
+      канарейки Gemini 302 / OpenAI 401 — зелёные

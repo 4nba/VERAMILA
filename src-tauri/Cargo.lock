@@ -1878,6 +1878,7 @@ name = "mila"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1885,6 +1886,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-single-instance",
  "ureq",
+ "webpki-roots 1.0.12",
  "windows-sys 0.59.0",
  "winreg 0.52.0",
 ]

@@ -127,7 +127,19 @@ pub fn build_masque_proxies(acct: &crate::profile::MasqueAccount, sni: &str) -> 
 /// relays). When present, AI domains are routed to `AI-EXIT` (`RELAY-EXIT` → `WARP-AUTO`
 /// fallback); otherwise straight to `WARP-AUTO`.
 pub fn build_config(settings: &Settings, proxies: &[Value], relay_provider: Option<&Path>) -> Result<String, String> {
-    build_engine_config(settings, proxies, relay_provider, "WARP-AUTO", 5000)
+    build_config_ai(settings, proxies, relay_provider, &[])
+}
+
+/// Like [`build_config`] plus AI SNI-proxy overrides (`domain -> proxy IPv4`):
+/// adds mihomo `hosts:` mappings and `DIRECT` rules for those AI domains so TLS goes
+/// straight to the SNI-proxy IP with the original SNI (see `crate::ai_exit`).
+pub fn build_config_ai(
+    settings: &Settings,
+    proxies: &[Value],
+    relay_provider: Option<&Path>,
+    ai_sni: &[(String, String)],
+) -> Result<String, String> {
+    build_engine_config(settings, proxies, relay_provider, "WARP-AUTO", 5000, ai_sni)
 }
 
 /// Builds the mihomo YAML profile for MASQUE mode (primary group `MASQUE-AUTO`).
@@ -136,9 +148,18 @@ pub fn build_masque_config(
     acct: &crate::profile::MasqueAccount,
     relay_provider: Option<&Path>,
 ) -> Result<String, String> {
+    build_masque_config_ai(settings, acct, relay_provider, &[])
+}
+
+pub fn build_masque_config_ai(
+    settings: &Settings,
+    acct: &crate::profile::MasqueAccount,
+    relay_provider: Option<&Path>,
+    ai_sni: &[(String, String)],
+) -> Result<String, String> {
     let proxies = build_masque_proxies(acct, &settings.masque_sni);
     // Cold MASQUE handshakes can take >5 s on a throttled link — give url-test 8 s.
-    build_engine_config(settings, &proxies, relay_provider, "MASQUE-AUTO", 8000)
+    build_engine_config(settings, &proxies, relay_provider, "MASQUE-AUTO", 8000, ai_sni)
 }
 
 fn build_engine_config(
@@ -147,6 +168,7 @@ fn build_engine_config(
     relay_provider: Option<&Path>,
     main_group: &str,
     group_timeout_ms: i64,
+    ai_sni: &[(String, String)],
 ) -> Result<String, String> {
     let names = crate::profile::proxy_names(proxies);
     if names.is_empty() {
@@ -196,6 +218,16 @@ fn build_engine_config(
     );
 
     root.insert(s("proxies"), Value::Sequence(proxies.to_vec()));
+
+    // AI SNI-proxy hosts overrides: `+.domain` covers the domain and all subdomains
+    // (e.g. `+.openai.com` -> api.openai.com / platform.openai.com); TLS SNI stays the domain.
+    if !ai_sni.is_empty() {
+        let mut hosts = Mapping::new();
+        for (domain, ip) in ai_sni {
+            hosts.insert(s(&format!("+.{domain}")), s(ip));
+        }
+        root.insert(s("hosts"), Value::Mapping(hosts));
+    }
 
     let relay = relay_provider.filter(|p| p.is_file());
     if let Some(path) = relay {
@@ -260,6 +292,11 @@ fn build_engine_config(
         s("IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"),
         s("DOMAIN-SUFFIX,local,DIRECT"),
     ];
+    // AI SNI-proxy: domains with a validated proxy IP go DIRECT to that IP (via `hosts:`),
+    // bypassing WARP/relays entirely — the proxy exits from a non-RU country.
+    for (domain, _ip) in ai_sni {
+        rules.push(s(&format!("DOMAIN-SUFFIX,{domain},DIRECT")));
+    }
     // User "via tunnel" list has priority over AI/direct/geo rules.
     for d in &settings.proxy_domains {
         rules.push(s(&format!("DOMAIN-SUFFIX,{d},{main_group}")));
@@ -280,8 +317,14 @@ fn build_engine_config(
 }
 
 /// Writes the generated AWG/Hybrid profile into `data_dir/cache/mihomo-awg.yaml`.
-pub fn write_config(data_dir: &Path, settings: &Settings, proxies: &[Value], relay_provider: Option<&Path>) -> Result<PathBuf, String> {
-    let yaml = build_config(settings, proxies, relay_provider)?;
+pub fn write_config(
+    data_dir: &Path,
+    settings: &Settings,
+    proxies: &[Value],
+    relay_provider: Option<&Path>,
+    ai_sni: &[(String, String)],
+) -> Result<PathBuf, String> {
+    let yaml = build_config_ai(settings, proxies, relay_provider, ai_sni)?;
     let dir = crate::paths::cache_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("mihomo-awg.yaml");
@@ -295,8 +338,9 @@ pub fn write_masque_config(
     settings: &Settings,
     acct: &crate::profile::MasqueAccount,
     relay_provider: Option<&Path>,
+    ai_sni: &[(String, String)],
 ) -> Result<PathBuf, String> {
-    let yaml = build_masque_config(settings, acct, relay_provider)?;
+    let yaml = build_masque_config_ai(settings, acct, relay_provider, ai_sni)?;
     let dir = crate::paths::cache_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("mihomo-masque.yaml");
@@ -487,6 +531,42 @@ mod tests {
         assert!(ai < direct, "AI rules must beat user direct list");
         assert!(direct < ru, "user direct list sits before geo RU shortcuts");
         assert_eq!(rules.last().copied(), Some("MATCH,WARP-AUTO"));
+    }
+
+    #[test]
+    fn config_with_ai_sni_adds_hosts_and_direct_rules() {
+        let ai = vec![
+            ("gemini.google.com".to_string(), "31.31.207.68".to_string()),
+            ("api.openai.com".to_string(), "31.31.207.68".to_string()),
+        ];
+        let yaml = build_config_ai(&Settings::default(), &sample_proxies(), None, &ai).unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+        // `+.domain` hosts keys cover subdomains too (api.openai.com via +.openai.com).
+        assert_eq!(doc["hosts"]["+.gemini.google.com"].as_str(), Some("31.31.207.68"));
+        assert_eq!(doc["hosts"]["+.api.openai.com"].as_str(), Some("31.31.207.68"));
+        let rules: Vec<&str> = doc["rules"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let sni_rule = rules
+            .iter()
+            .position(|r| *r == "DOMAIN-SUFFIX,gemini.google.com,DIRECT")
+            .expect("SNI DIRECT rule");
+        let warp_rule = rules
+            .iter()
+            .position(|r| *r == "DOMAIN-SUFFIX,gemini.google.com,WARP-AUTO")
+            .expect("AI tunnel rule");
+        let private_idx = rules.iter().position(|r| *r == "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve").unwrap();
+        assert!(
+            private_idx < sni_rule && sni_rule < warp_rule,
+            "SNI rule must come after private rules and before AI tunnel rules: {rules:?}"
+        );
+        // MASQUE profile gets the same overrides.
+        let acct = crate::profile::MasqueAccount { private_key: "PK".into(), public_key: "PUB".into(), ip: "172.16.0.2".into() };
+        let m = build_masque_config_ai(&Settings::default(), &acct, None, &ai).unwrap();
+        let md: Value = serde_yaml::from_str(&m).unwrap();
+        assert_eq!(md["hosts"]["+.api.openai.com"].as_str(), Some("31.31.207.68"));
+        // Without overrides there is no hosts section.
+        let plain = build_config(&Settings::default(), &sample_proxies(), None).unwrap();
+        let pd: Value = serde_yaml::from_str(&plain).unwrap();
+        assert!(pd.get("hosts").is_none());
     }
 
     #[test]

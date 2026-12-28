@@ -8,6 +8,7 @@
 //! - `canary`: end-to-end probes (Gemini, OpenAI, YouTube, Discord, GitHub, egress)
 //! - `profile` / `settings` / `paths`: data & configuration
 
+pub mod ai_exit;
 pub mod autostart;
 pub mod canary;
 pub mod dpi;

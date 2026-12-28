@@ -103,9 +103,44 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
 ### Что дальше (MVP-2 остаток)
 
 - TUN-режим (Wintun) для per-domain/per-app маршрутизации без системного прокси.
-- Живой AI-выход (upc-релеи недоступны; альтернатива — Smart-DNS/SNI-proxy или VPN Gate).
 - Установщик/служба Windows, трей.
 - Живая проверка DPI на winws2 (нужен клик UAC; парсер и рантайм уже готовы).
+- Фоновое автообновление и self-update приложения (после собственного релиз-канала).
+
+## AI-выход через SNI-proxy (как AiSmartDns в VelaMirel) — 28.12.2026
+
+Проблема: AI-сервисы (Gemini, OpenAI, Claude…) геоблокируют РФ, а WARP/MASQUE выходит
+с `loc=RU`, плюс upc-релеи `*.llimonix.pw` сейчас недоступны (TCP 443 закрыт).
+Решение — **SNI-proxy** (та же идея, что в `vela-dns` → `AiSmartDns`):
+
+- Новый модуль `src-tauri/src/ai_exit.rs`: резолвит AI-домены через DNS-over-TLS:
+  1. **webshift** `d.webshiftvpn.ru` (31.31.207.68:853) — один SNI-proxy IP на все
+     AI-домены. Сертификат DoT у webshift просрочен, поэтому для discovery он
+     принимается без проверки, но **каждый полученный IP обязан пройти настоящий
+     TLS-handshake с WebPKI-проверкой** для `gemini.google.com` и `api.openai.com` —
+     подмена DNS-ответа не пройдёт;
+  2. fallback **bezmezhau** `dns.bezmezhau.com` (143.20.64.55:853, валидный сертификат) —
+     по-доменный резолв + TLS-проба.
+- Найденные пары `домен → IP` кэшируются в `%APPDATA%\Mila\ai-exit.json` (TTL 30 мин,
+  при сбое сети используется устаревший кэш).
+- mihomo-конфиг (AWG / MASQUE / Hybrid) получает:
+  - `hosts: { '+.gemini.google.com': 31.31.207.68, '+.openai.com': 31.31.207.68, … }`
+    (`+.domain` покрывает домен и поддомены — `api.openai.com` идёт через `+.openai.com`);
+  - правила `DOMAIN-SUFFIX,<ai-домен>,DIRECT` **раньше** AI-EXIT/RELAY/MATCH: TCP идёт
+    напрямую на SNI-proxy IP, TLS SNI остаётся исходным (`gemini.google.com`), прокси
+    выходит из не-РФ страны.
+- Канарейка Gemini проверяется без follow-redirect: `302` от `gemini.google.com` =
+  маршрут жив (редирект ведёт на `google.com/sorry` — анти-бот Google, не геоблок);
+  OpenAI — `401` (не `403`).
+- **Живой результат** (`smoke_awg` / `smoke_masque`, 28.12.2026):
+  Gemini **302** (0.84 с) ✓, OpenAI **401** (0.90 с) ✓, YouTube/Discord/GitHub ✓ —
+  все 5 канареек зелёные при egress WARP `loc=RU`.
+- Из зависимостей добавлены `rustls` (ring) и `webpki-roots` — используются для
+  DoT-клиента и TLS-валидации SNI-proxy.
+- Замечание: общий IP webshift иногда получает у Google капчу «unusual traffic»
+  (302 → `/sorry`, после перехода 429) — это анти-бот, не геоблок; API-хосты
+  (`generativelanguage.googleapis.com`, `api.openai.com`) и остальные AI-домены
+  работают через тот же hosts-override.
 
 ## Поддержка zapret2 / winws2 (Flowseal 2.x) — 28.12.2026
 
