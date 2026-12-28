@@ -1,4 +1,7 @@
-# Mila — MVP-1 (PC-клиент в духе Vela Mirel)
+# VERAMILA (Mila) — Windows-клиент для обхода DPI и цензуры
+
+Репозиторий: **https://github.com/4nba/VERAMILA** · лицензия MIT (см. [LICENSE](LICENSE)) ·
+финальное ревью: [docs/FINAL_REVIEW.md](docs/FINAL_REVIEW.md).
 
 Один Windows-клиент: режимы **DPI** (zapret/winws + WinDivert), **WARP AWG**
 (mihomo + AmneziaWG 3.1), **Гибрид** (mihomo на системном прокси + zapret для
@@ -338,3 +341,16 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
   (в окне 760 — без скролла); `node --check ui/app.js` ок; все 35 id из
   `app.js` есть в `index.html`. Реальный скриншот окна WebView2:
   `docs/screenshots/ui-live-1040.png`.
+
+## Репозиторий, лицензия и сторонние компоненты
+
+- **GitHub**: https://github.com/4nba/VERAMILA (публичный репозиторий, ветка `main`).
+- **Лицензия**: MIT — см. [LICENSE](LICENSE) (код Mila/VERAMILA).
+- **Сторонние движки** (в репозиторий не входят; скачиваются
+  `scripts\prepare-runtime.ps1` / `scripts\fetch-runtime.ps1` в `runtime\`):
+  - mihomo (MetaCubeX) — GPL-3.0;
+  - zapret / zapret2 (bol-van, сборки Flowseal) — MIT/GPL по апстриму;
+  - warpscout (vernette) — MIT;
+  - tg-ws-proxy-rs (valnesfjord) — MIT (v2.9.1, sha256 закреплён);
+  - Wintun 0.14.1 (WireGuard) — GPL-2.0 (wintun.dll, sha256 закреплён; для TUN).
+- **Финальное ревью**: [docs/FINAL_REVIEW.md](docs/FINAL_REVIEW.md).

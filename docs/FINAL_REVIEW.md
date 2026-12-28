@@ -1,0 +1,91 @@
+# Финальное ревью VERAMILA (Mila) — 29.12.2026
+
+Репозиторий: **https://github.com/4nba/VERAMILA** (публичный, MIT).
+Ветка: `main`. Приложение: Tauri 2 + Rust, Windows 10/11 x64.
+
+## 1. Что проверено
+
+### Сборка и тесты
+- `cargo clippy --all-targets` — без предупреждений (CI: `-D warnings`).
+- `cargo test -- --test-threads=1` — **54 passed, 0 failed** (последний полный
+  прогон 29.12.2026, включая живые smoke-тесты AWG / MASQUE / AI SNI-exit /
+  Telegram WS / one-click обновления движков).
+- `node --check ui/app.js` — ок; все 35 id из JS присутствуют в HTML.
+- Release-сборка: `mila.exe` ~12.4 МБ, `mila-dpi.exe` ~2.6 МБ; портативный
+  `dist/Mila-0.1.0-win64.zip` — 58.2 МБ (в git не входит, собирается
+  `scripts/make-dist.ps1`).
+- CI (`.github/workflows/ci.yml`): Windows runner, `node --check` + clippy.
+
+### Функциональность (подтверждено живыми прогонами)
+| Блок | Статус | Доказательство |
+|---|---|---|
+| **DPI** (zapret 1.10.4, winws + WinDivert) | работает | 22 стратегии разобраны из `general*.bat`; DPI-режим и Автопилот проверялись ранее живыми прогонами; канарейки YouTube/Discord/GitHub |
+| **zapret2 / winws2 2.0.0** | поддержка готова, живой DPI ждёт UAC-клика | 24/24 стратегии разобраны в temp-runtime (57–84 args), хелпер выбирает `winws.exe`/`winws2.exe`; переключение `fetch-runtime.ps1 -ZapretVersion 2.0.0` |
+| **WARP AWG** (mihomo 1.19.36, AmneziaWG 3.1) | работает | живой smoke: YouTube 200, Discord 200, GitHub 200, Gemini 302, OpenAI 401; egress RU/ARN, warp=on |
+| **WARP MASQUE** (8 эндпоинтов H3/H2, SNI) | работает | живой smoke: YouTube/Discord/GitHub 200, Gemini 302, OpenAI 401 |
+| **Системный TUN (Wintun 0.14.1)** | работает (живой тест 29.12) | адаптер `Meta`, маршрут `0.0.0.0/0 → 198.18.0.2`; curl напрямую через TUN: YouTube 200, GitHub 200, Gemini 302, OpenAI 401; egress `RU/ARN warp=on`; трафик процессов в логе `WARP-AUTO[WARP-AWG-*]`, `vk.ru → DIRECT` |
+| **AI-выход SNI-proxy** | работает | webshift `31.31.207.68` DoT-discovery + обязательный WebPKI TLS-probe, fallback bezmezhau; `hosts: '+.domain'` + `DIRECT`; кэш `ai-exit.json` 30 мин; Gemini 302, OpenAI 401 при egress RU |
+| **Telegram-прокси** (tg-ws-proxy-rs 2.9.1) | работает | запуск/остановка, `tg://proxy` ссылка с кнопкой «Копировать» |
+| **Per-app / per-domain** | работает | `PROCESS-NAME,<exe>,<group|DIRECT>`, `DOMAIN-SUFFIX`, `find-process-mode: strict`, санитайзеры (100 процессов / 200 доменов) |
+| **TUN + per-app** | работает | `PROCESS-NAME` в TUN-режиме (find-process-mode strict), подтверждено логом mihomo |
+| **Трей / close-to-tray / single-instance** | проверено вживую | `WM_CLOSE` скрывает окно, процесс жив; второй запуск показывает окно первого |
+| **Установщик** | проверен в temp-каталоге | `install.ps1` / `uninstall.ps1`: файлы, ярлыки, автозапуск, чистое удаление |
+| **Обновления движков** | проверено | `engines.json`, GitHub latest check, суточная фоновая проверка, one-click `update_engines` (`fetch-runtime.ps1 -Latest`) |
+| **Автопилот DPI** | проверено логикой/UI | порядок `default → alt6 → alt → alt2..N → ...`, ранняя остановка на 3/3, дедлайн 420 с |
+| **UX** | проверено | однопанельный дашборд 1040×760 без прокрутки; метрики 1024×665: `appScroll 665/665`; реальный скриншот WebView2 `docs/screenshots/ui-live-1040.png` |
+
+### Безопасность и гигиена репозитория
+- Секретов в git нет: `git grep` по ключам/токенам — только тестовые заглушки
+  (`AAAA…=`, `"PK"`), реальные `warp-awg.yaml`, `masque-account.json`,
+  `tg.json`, `ai-exit.json` живут только в `%APPDATA%\Mila`.
+- `.gitignore`: `runtime/`, `dist/`, `target/`, `*.log`, `.env`, `/secrets/`.
+- Привилегированный хелпер `mila-dpi.exe`: закрепляет движки относительно
+  своего exe, игнорирует env/job exe/cwd; TUN-конфиг — только `*.yaml` внутри
+  `<data>\cache`; Job Object `KILL_ON_JOB_CLOSE` для mihomo/winws; GUI не
+  требует прав администратора.
+- DoT-discovery для webshift (просроченный сертификат) принимается только для
+  получения IP, каждый IP обязан пройти TLS-handshake с WebPKI-валидацией;
+  приватные/служебные/Google-диапазоны отбрасываются.
+- Системный прокси: бэкап перед изменением и восстановление при отключении,
+  а также при следующем запуске после краша (`restore_if_backup_exists`).
+- Лицензия: MIT (`LICENSE`); в README перечислены сторонние движки и их
+  лицензии (скачиваются скриптами, в репозитории не хранятся).
+
+### Найдено и исправлено за время итераций (сводка)
+1. **TUN-гонка старта** (живой тест 29.12): контроллер/mixed-порт открываются
+   на ~3 с раньше Wintun-адаптера; канарейки падали с `os error 10053`.
+   Исправлено: хелпер пишет `state=starting` до маркера `Tun adapter
+   listening at:` (fallback 12 с), GUI ждёт `running` + контроллер.
+2. **mihomo не падает при ошибке TUN** — хелпер ловит `Start TUN listening
+   error` / `configure tun interface` в логе, убивает mihomo и отдаёт ошибку.
+3. **DNS-петля TUN**: `direct-nameserver` в TUN-режиме заменён с `system` на
+   DoH IP (`1.1.1.1`/`8.8.8.8`).
+4. **AI hosts**: `openai.com` → `+.openai.com` (покрытие `api.openai.com`).
+5. **Автопилот**: алфавитная сортировка ID ставила `alt10` раньше `alt2`, а
+   `default` — в середину; введён явный ранг + ранняя остановка на 3/3.
+6. **UX**: настройки уезжали под сгиб (колонка 280px, >900px высоты);
+   переверстано в однопанельный дашборд (см. `docs/UX_RESEARCH.md`).
+7. **Job Object** для дочерних движков — падение хелпера снимает TUN/маршруты.
+
+## 2. Известные ограничения (не блокируют релиз)
+
+- **Повторный UAC-клик на финальной сборке**: после исправления гонки старта
+  TUN живой тест с автоматическими канарейками сразу после подключения ещё не
+  выполнялся пользователем (нужен один клик UAC; ранее канарейки были зелёными
+  вручную/через curl).
+- **Живой DPI на winws2 2.0.0** не проверялся (нужен UAC-клик; парсер и
+  хелпер готовы, `winws2.exe` имеет манифест requireAdministrator).
+- **Self-update приложения** не реализован (движки обновляются; для
+  self-update нужен собственный подписанный релизный канал; GitHub Release с
+  zip не публиковался — `dist/` в `.gitignore`).
+- **TUN-стек** — mihomo (sing-tun/Wintun), не нативный smoltcp-роутер
+  VelaMirel; per-flow логика vela-tun не портирована.
+- Сборка не подписана (SmartScreen предупредит при первом запуске).
+- Локализация только русская.
+
+## 3. Итог
+
+Код готов к публикации в `4nba/VERAMILA`: чистая история коммитов, MIT,
+CI, документация (README, REVIEW, UX_RESEARCH, GUIDES_RESEARCH,
+COMPARE_MILA_YO, PORTABILITY_AND_UPDATES, FINAL_REVIEW), 54 зелёных теста,
+clippy чист, живые проверки TUN/AWG/MASQUE/AI/Telegram/UX зафиксированы.
