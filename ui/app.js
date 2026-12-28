@@ -10,8 +10,8 @@
   ];
 
   const CANARY_META = [
-    { id: 'gemini', name: 'Gemini', sub: 'gemini.google.com' },
-    { id: 'openai', name: 'OpenAI API', sub: 'api.openai.com · 200/401 = ок, 403 = гео-блок' },
+    { id: 'gemini', name: 'Gemini', sub: 'gemini.google.com', hint: '302 = маршрут жив' },
+    { id: 'openai', name: 'OpenAI API', sub: 'api.openai.com', hint: '200/401 = ок, 403 = гео-блок' },
     { id: 'youtube', name: 'YouTube', sub: 'youtube.com' },
     { id: 'discord', name: 'Discord', sub: 'discord.com' },
     { id: 'github', name: 'GitHub', sub: 'github.com' },
@@ -22,6 +22,10 @@
   let busy = false;
   let settingsLoaded = false;
   let lastLogsText = '';
+  let savedSnapshot = null;
+  let toastTimer = 0;
+  let updateArmed = false;
+  let updateArmTimer = 0;
 
   function modeMeta(id) {
     return MODES.find((m) => m.id === id) || { id, label: id, hint: '' };
@@ -36,6 +40,7 @@
       b.dataset.mode = m.id;
       b.textContent = m.label;
       b.title = m.hint;
+      b.setAttribute('aria-pressed', 'false');
       b.addEventListener('click', () => {
         if (busy || m.soon) return;
         selectedMode = m.id;
@@ -54,7 +59,8 @@
     for (const p of data.profiles || []) {
       const o = document.createElement('option');
       o.value = p.id;
-      o.textContent = p.name + ' (' + p.id + ')';
+      o.textContent = p.name;
+      o.title = p.name + ' · ' + p.id;
       sel.appendChild(o);
     }
     sel.value = data.settings.dpi_strategy;
@@ -68,6 +74,36 @@
     $('#setAutostart').checked = !!data.settings.autostart;
     if (MODES.some((m) => m.id === data.settings.mode && !m.soon)) {
       selectedMode = data.settings.mode;
+    }
+    savedSnapshot = JSON.stringify(settingsFormValues());
+    updateDirty(false);
+  }
+
+  function settingsFormValues() {
+    const s = (data && data.settings) || {};
+    return {
+      mode: selectedMode,
+      dpi_strategy: $('#setStrategy').value || s.dpi_strategy,
+      mihomo_port: parseInt($('#setPort').value, 10) || s.mihomo_port,
+      masque_sni: ($('#setMasqueSni').value || '').trim() || s.masque_sni,
+      proxy_domains: parseDomainList($('#setProxyDomains').value),
+      direct_domains: parseDomainList($('#setDirectDomains').value),
+      proxy_processes: parseAppList($('#setProxyApps').value),
+      direct_processes: parseAppList($('#setDirectApps').value),
+      tun: !!$('#setTun').checked,
+      autostart: !!$('#setAutostart').checked,
+    };
+  }
+
+  function updateDirty(forceDisabled) {
+    if (!data || savedSnapshot === null) return;
+    const dirty = JSON.stringify(settingsFormValues()) !== savedSnapshot;
+    const btn = $('#btnSave');
+    if (btn) btn.disabled = !!forceDisabled || !dirty;
+    const st = $('#saveState');
+    if (st) {
+      st.textContent = dirty ? 'есть изменения' : 'нет изменений';
+      st.classList.toggle('dirty', dirty);
     }
   }
 
@@ -95,15 +131,18 @@
       via.textContent = c ? (c.via === 'proxy' ? 'через прокси' : 'напрямую') : '—';
 
       const code = document.createElement('span');
-      code.className = 'canary-code';
-      code.textContent = c ? (c.status != null ? 'HTTP ' + c.status : 'нет ответа') : '';
+      code.className = 'canary-code' + (c ? (c.ok ? ' ok' : ' bad') : '');
+      code.textContent = c
+        ? (c.ok ? '✓ ' : '✕ ') + (c.status != null ? 'HTTP ' + c.status : 'нет ответа')
+        : '';
 
       const ms = document.createElement('span');
       ms.className = 'canary-ms';
       ms.textContent = c ? c.ms + ' мс' : '';
 
       row.append(dot, name, via, code, ms);
-      if (c && c.note) row.title = c.note;
+      const tip = [c && c.note, meta.hint].filter(Boolean).join(' · ');
+      if (tip) row.title = tip;
       wrap.appendChild(row);
     }
   }
@@ -120,8 +159,11 @@
 
     // mode pills
     document.querySelectorAll('.mode-pill').forEach((b) => {
-      b.classList.toggle('active', b.dataset.mode === selectedMode);
+      const active = b.dataset.mode === selectedMode;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
+    updateDirty(starting);
 
     // orb
     const orb = $('#orb');
@@ -139,8 +181,10 @@
       connected: 'Подключено · ' + modeMeta(data.mode).label,
       error: 'Ошибка',
     };
-    $('#statusTitle').textContent = titles[st] || st;
-    $('#statusDetail').textContent = data.detail || '';
+    const titleText = titles[st] || st;
+    $('#statusTitle').textContent = titleText;
+    const detailText = data.detail || '';
+    $('#statusDetail').textContent = st === 'stopped' && detailText === titleText ? 'Выберите режим и нажмите ВКЛ' : detailText;
 
     const chip = $('#statusChip');
     chip.className = 'chip ' + (connected ? 'chip-ok' : starting ? 'chip-busy' : failed ? 'chip-err' : 'chip-idle');
@@ -162,16 +206,25 @@
       issues.classList.add('hidden');
     }
 
-    // TUN toggle availability (wintun.dll staged or not)
+    // TUN toggle availability (wintun.dll staged or not) + active TUN chip in the top bar
     const tunBox = $('#setTun');
     const tunOk = data.tun_available !== false;
     tunBox.disabled = !tunOk;
+    tunBox.parentElement.classList.toggle('disabled', !tunOk);
     tunBox.parentElement.title = tunOk
       ? 'TUN перехватывает весь системный трафик через Wintun и не трогает системный прокси. Нужен UAC (mihomo запускается через mila-dpi.exe).'
       : 'Нет runtime\\mihomo\\wintun.dll — выполните scripts\\prepare-runtime.ps1';
+    const tunChip = $('#tunChip');
+    if (tunChip) tunChip.classList.toggle('hidden', !data.tun_active);
+    orb.setAttribute('aria-label', connected ? 'Отключить' : 'Подключить');
 
     // canaries / autopilot buttons
     $('#btnCanaries').disabled = !connected || busy;
+    $('#btnCanaries').title = !connected
+      ? 'Сначала подключитесь — канарейки проверяют активный маршрут'
+      : busy
+        ? 'Идёт проверка…'
+        : 'Перепроверить канарейки через активный маршрут';
     $('#btnAutopick').disabled = busy || starting;
     $('#btnCheckUpdates').disabled = busy || starting;
     $('#btnUpdateEngines').disabled = busy || starting;
@@ -183,6 +236,7 @@
     const eg = data.egress;
     const hasEg = eg && !eg.error && (eg.ip || eg.loc);
     $('#egIp').textContent = hasEg ? (eg.ip || '—') : '—';
+    $('#egIp').title = hasEg && eg.ip ? 'Нажмите, чтобы скопировать IP' : '';
     $('#egLoc').textContent = hasEg ? [eg.loc, eg.colo].filter(Boolean).join(' · ') || '—' : '—';
     $('#egWarp').textContent = hasEg ? (eg.warp || '—') : '—';
     const egChip = $('#egressChip');
@@ -201,16 +255,22 @@
     tgBtn.disabled = busy || !tgAvailable;
     tgBtn.classList.toggle('on', !!tg.running);
     tgBtn.textContent = tg.running ? 'Выключить' : 'Включить';
+    const tgState = $('#tgStatus');
+    const tgLinkRow = $('#tgLinkRow');
     const tgLink = $('#tgLink');
     if (tg.running) {
-      $('#tgStatus').textContent = 'работает на 127.0.0.1:' + tg.port + ' · секрет …' + (tg.secret_tail || '');
+      tgState.textContent = 'работает · 127.0.0.1:' + tg.port + ' · секрет …' + (tg.secret_tail || '');
+      tgState.classList.add('on');
       tgLink.textContent = tg.link || '';
-      tgLink.classList.remove('hidden');
+      tgLink.title = tg.link || '';
+      tgLinkRow.classList.remove('hidden');
     } else {
-      $('#tgStatus').textContent = tgAvailable
+      tgState.textContent = tgAvailable
         ? 'остановлен' + (tg.last_error ? ' · ' + tg.last_error : '')
-        : 'tg-ws-proxy.exe не найден (запустите prepare-runtime.ps1)';
-      tgLink.classList.add('hidden');
+        : 'tg-ws-proxy.exe не найден (prepare-runtime.ps1)';
+      tgState.classList.remove('on');
+      tgLinkRow.classList.add('hidden');
+      $('#btnCopyTg').textContent = 'Копировать';
     }
 
     // logs
@@ -305,6 +365,60 @@
     }
   }
 
+  function toast(msg, isErr = false) {
+    const el = $('#toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.toggle('err', !!isErr);
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), isErr ? 4500 : 2200);
+  }
+
+  async function copyText(text, selectEl) {
+    if (!text) return false;
+    let ok = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    } catch (e) {
+      ok = false;
+    }
+    if (!ok && selectEl) {
+      const range = document.createRange();
+      range.selectNodeContents(selectEl);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      try {
+        ok = document.execCommand('copy');
+      } catch (e) {
+        ok = false;
+      }
+    }
+    return ok;
+  }
+
+  async function copyTgLink() {
+    const link = (data && data.tg && data.tg.link) || '';
+    if (!link) return;
+    const ok = await copyText(link, $('#tgLink'));
+    const btn = $('#btnCopyTg');
+    btn.textContent = ok ? 'Скопировано' : 'Выделено';
+    setTimeout(() => {
+      btn.textContent = 'Копировать';
+    }, 1400);
+  }
+
+  async function onEgIpClick() {
+    const ip = (data && data.egress && data.egress.ip) || '';
+    if (!ip) return;
+    const ok = await copyText(ip, $('#egIp'));
+    toast(ok ? 'IP скопирован: ' + ip : 'Не удалось скопировать IP', !ok);
+  }
+
   async function onTgClick() {
     if (busy || !data) return;
     const enable = !(data.tg && data.tg.running);
@@ -314,7 +428,7 @@
       data = await invoke('set_tg', { enabled: enable });
     } catch (e) {
       console.error('set_tg failed', e);
-      alert('Telegram-прокси: ' + e);
+      toast('Telegram-прокси: ' + e, true);
     } finally {
       busy = false;
       render();
@@ -345,7 +459,7 @@
       data = await invoke('check_updates');
     } catch (e) {
       console.error('check_updates failed', e);
-      alert('Проверка обновлений: ' + e);
+      toast('Проверка обновлений: ' + e, true);
     } finally {
       busy = false;
       render();
@@ -353,16 +467,39 @@
     }
   }
 
+  function disarmUpdate() {
+    updateArmed = false;
+    clearTimeout(updateArmTimer);
+    const btn = $('#btnUpdateEngines');
+    if (btn) {
+      btn.textContent = 'Обновить движки';
+      btn.classList.remove('armed');
+    }
+  }
+
   async function onUpdateEnginesClick() {
     if (busy || !data) return;
+    const btn = $('#btnUpdateEngines');
+    if (!updateArmed) {
+      // Two-step confirmation instead of a blocking alert: updates stop the active mode + TG proxy.
+      updateArmed = true;
+      btn.textContent = 'Точно обновить?';
+      btn.classList.add('armed');
+      toast('Будут остановлены активный режим и Telegram-прокси. Нажмите кнопку ещё раз для подтверждения.');
+      clearTimeout(updateArmTimer);
+      updateArmTimer = setTimeout(disarmUpdate, 5000);
+      return;
+    }
+    disarmUpdate();
     busy = true;
     render();
     try {
       data = await invoke('update_engines');
       render();
+      toast('Движки обновлены — подробности в журнале');
     } catch (e) {
       console.error('update_engines failed', e);
-      alert('Обновление движков: ' + e);
+      toast('Обновление движков: ' + e, true);
     } finally {
       busy = false;
       render();
@@ -371,31 +508,18 @@
   }
 
   async function onSaveClick() {
-    if (!data) return;
-    const settings = {
-      ...data.settings,
-      mode: selectedMode,
-      dpi_strategy: $('#setStrategy').value || data.settings.dpi_strategy,
-      mihomo_port: parseInt($('#setPort').value, 10) || data.settings.mihomo_port,
-      masque_sni: ($('#setMasqueSni').value || '').trim() || data.settings.masque_sni,
-      proxy_domains: parseDomainList($('#setProxyDomains').value),
-      direct_domains: parseDomainList($('#setDirectDomains').value),
-      proxy_processes: parseAppList($('#setProxyApps').value),
-      direct_processes: parseAppList($('#setDirectApps').value),
-      tun: !!$('#setTun').checked,
-      autostart: !!$('#setAutostart').checked,
-    };
-    const btn = $('#btnSave');
+    if (!data || busy) return;
+    const settings = { ...data.settings, ...settingsFormValues() };
     try {
       data = await invoke('save_settings', { settings });
+      // Re-sync the form with the sanitized values returned by Rust and reset the dirty baseline.
+      settingsLoaded = false;
+      savedSnapshot = null;
       render();
-      const old = btn.textContent;
-      btn.textContent = 'Сохранено ✓';
-      setTimeout(() => {
-        btn.textContent = old;
-      }, 1400);
+      toast('Настройки сохранены');
     } catch (e) {
-      alert('Не удалось сохранить настройки: ' + e);
+      console.error('save_settings failed', e);
+      toast('Не удалось сохранить настройки: ' + e, true);
     }
   }
 
@@ -405,9 +529,17 @@
     $('#btnCanaries').addEventListener('click', onCanariesClick);
     $('#btnAutopick').addEventListener('click', onAutopickClick);
     $('#btnTg').addEventListener('click', onTgClick);
+    $('#btnCopyTg').addEventListener('click', copyTgLink);
+    $('#egIp').addEventListener('click', onEgIpClick);
     $('#btnSave').addEventListener('click', onSaveClick);
     $('#btnCheckUpdates').addEventListener('click', onCheckUpdatesClick);
     $('#btnUpdateEngines').addEventListener('click', onUpdateEnginesClick);
+    document
+      .querySelectorAll('.settings-card input, .settings-card select, .settings-card textarea')
+      .forEach((el) => {
+        el.addEventListener('input', () => updateDirty(busy));
+        el.addEventListener('change', () => updateDirty(busy));
+      });
     refresh();
     setInterval(refresh, 1300);
   });

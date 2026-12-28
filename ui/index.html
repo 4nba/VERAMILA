@@ -7,47 +7,48 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <div class="bg-glow bg-glow-a"></div>
-  <div class="bg-glow bg-glow-b"></div>
+  <div class="bg-glow bg-glow-a" aria-hidden="true"></div>
+  <div class="bg-glow bg-glow-b" aria-hidden="true"></div>
 
   <main class="app">
     <header class="topbar">
       <div class="brand">
-        <div class="brand-orb"></div>
+        <div class="brand-orb" aria-hidden="true"></div>
         <div>
           <div class="brand-name">MILA</div>
-          <div class="brand-sub">PC-клиент · DPI · WARP AWG · Гибрид</div>
+          <div class="brand-sub">DPI · WARP AWG · MASQUE · TUN · Telegram</div>
         </div>
       </div>
       <div class="top-right">
+        <div id="tunChip" class="chip chip-tun hidden" title="Системный TUN (Wintun) активен — системный прокси не используется">TUN · Wintun</div>
         <div id="egressChip" class="chip chip-muted">egress —</div>
         <div id="statusChip" class="chip chip-idle">Отключено</div>
       </div>
     </header>
 
-    <div id="issues" class="banner banner-warn hidden"></div>
+    <div id="issues" class="banner banner-warn hidden" role="alert"></div>
 
     <section class="grid-main">
       <div class="card control-card">
         <div class="card-title">Управление</div>
 
         <div class="orb-wrap">
-          <div class="orb-ring"></div>
-          <button id="orb" class="orb" title="Подключить / отключить">
+          <div class="orb-ring" aria-hidden="true"></div>
+          <button id="orb" class="orb" title="Подключить / отключить" aria-label="Подключить или отключить">
             <span id="orbLabel">ВКЛ</span>
           </button>
         </div>
 
-        <div id="statusTitle" class="status-title">Отключено</div>
+        <div id="statusTitle" class="status-title" aria-live="polite">Отключено</div>
         <div id="statusDetail" class="status-detail">Выберите режим и нажмите кнопку</div>
 
-        <div id="modes" class="modes"></div>
+        <div id="modes" class="modes" role="group" aria-label="Режим подключения"></div>
 
-        <div id="errorBox" class="banner banner-error hidden"></div>
+        <div id="errorBox" class="banner banner-error hidden" role="alert"></div>
 
         <div class="control-actions">
-          <button id="btnCanaries" class="btn btn-ghost" disabled>Проверить снова</button>
-          <button id="btnAutopick" class="btn btn-ghost" title="Перебрать все стратегии DPI (default → alt6 → alt…) и оставить лучшую; остановится на первой, где YouTube/Discord/GitHub все зелёные. Один запрос UAC.">Автопилот DPI</button>
+          <button id="btnCanaries" class="btn" disabled>Проверить снова</button>
+          <button id="btnAutopick" class="btn" title="Перебрать все стратегии DPI (default → alt6 → alt…) и оставить лучшую; остановится на первой, где YouTube/Discord/GitHub все зелёные. Один запрос UAC.">Автопилот DPI</button>
         </div>
       </div>
 
@@ -60,83 +61,102 @@
         <div id="canaries" class="canary-list"></div>
 
         <div class="egress-box">
-          <div class="egress-row"><span class="muted">IP</span><span id="egIp">—</span></div>
-          <div class="egress-row"><span class="muted">Страна / узел</span><span id="egLoc">—</span></div>
-          <div class="egress-row"><span class="muted">WARP</span><span id="egWarp">—</span></div>
+          <div class="egress-cell"><span class="muted">IP</span><span id="egIp" class="copyable" title="Нажмите, чтобы скопировать IP">—</span></div>
+          <div class="egress-cell"><span class="muted">Страна / узел</span><span id="egLoc">—</span></div>
+          <div class="egress-cell"><span class="muted">WARP</span><span id="egWarp">—</span></div>
         </div>
 
-        <div class="hint">
-          Канарейки идут через активный маршрут. В гибриде YouTube и Discord проверяются напрямую (DPI), остальные — через прокси.
-        </div>
+        <div class="hint">Канарейки идут через активный маршрут; в гибриде YouTube и Discord проверяются напрямую (DPI).</div>
 
         <div class="tg-box">
           <div class="tg-row">
-            <div>
-              <div class="tg-title">Telegram-прокси <span class="muted small">MTProto WS · tg-ws-proxy-rs</span></div>
-              <div id="tgStatus" class="muted small">остановлен</div>
+            <div class="tg-head">
+              <span class="tg-title">Telegram-прокси</span>
+              <span class="muted small">MTProto WS · tg-ws-proxy-rs</span>
+              <span id="tgStatus" class="tg-state">остановлен</span>
             </div>
             <button id="btnTg" class="btn btn-mini">Включить</button>
           </div>
-          <code id="tgLink" class="tg-link hidden"></code>
+          <div id="tgLinkRow" class="tg-link-row hidden">
+            <code id="tgLink" class="tg-link"></code>
+            <button id="btnCopyTg" class="btn btn-mini" title="Скопировать ссылку в буфер обмена">Копировать</button>
+          </div>
         </div>
       </div>
     </section>
 
     <section class="grid-bottom">
+      <div class="card settings-card">
+        <div class="card-title-row">
+          <div class="card-title">Настройки</div>
+          <div id="saveState" class="save-state">нет изменений</div>
+        </div>
+
+        <div class="settings-grid">
+          <div class="set-col">
+            <label class="field">
+              <span>Стратегия DPI</span>
+              <select id="setStrategy"></select>
+            </label>
+            <label class="field">
+              <span>Порт mihomo (mixed)</span>
+              <input id="setPort" type="number" min="1024" max="65535" />
+            </label>
+            <label class="field">
+              <span>MASQUE SNI</span>
+              <input id="setMasqueSni" type="text" placeholder="www.apple.com" spellcheck="false" autocomplete="off" />
+            </label>
+            <label class="check">
+              <input id="setTun" type="checkbox" />
+              <span>Системный TUN (Wintun)</span>
+            </label>
+            <label class="check">
+              <input id="setAutostart" type="checkbox" />
+              <span>Автозапуск с Windows</span>
+            </label>
+            <div class="hint">TUN не трогает системный прокси; нужен UAC. Изменения — после переподключения.</div>
+          </div>
+
+          <div class="set-col">
+            <label class="field grow">
+              <span>Домены через туннель</span>
+              <textarea id="setProxyDomains" spellcheck="false" autocomplete="off" placeholder="example.com, *.example.org"></textarea>
+            </label>
+            <label class="field grow">
+              <span>Домены напрямую (мимо туннеля)</span>
+              <textarea id="setDirectDomains" spellcheck="false" autocomplete="off" placeholder="my-bank.ru"></textarea>
+            </label>
+          </div>
+
+          <div class="set-col">
+            <label class="field grow">
+              <span>Приложения через туннель (exe)</span>
+              <textarea id="setProxyApps" spellcheck="false" autocomplete="off" placeholder="Telegram.exe, chrome.exe"></textarea>
+            </label>
+            <label class="field grow">
+              <span>Приложения напрямую (exe)</span>
+              <textarea id="setDirectApps" spellcheck="false" autocomplete="off" placeholder="qbittorrent.exe"></textarea>
+            </label>
+          </div>
+        </div>
+
+        <div class="settings-actions">
+          <button id="btnCheckUpdates" class="btn" title="Сравнить установленные движки с последними релизами GitHub (результат — в журнале)">Проверить обновления</button>
+          <button id="btnUpdateEngines" class="btn" title="Скачать последние совместимые версии mihomo / warpscout / tg-ws-proxy-rs. Активный режим будет отключён.">Обновить движки</button>
+          <button id="btnSave" class="btn btn-primary" disabled>Сохранить</button>
+        </div>
+      </div>
+
       <div class="card logs-card">
         <div class="card-title-row">
           <div class="card-title">Журнал</div>
           <div class="muted small">%APPDATA%\Mila\logs</div>
         </div>
-        <pre id="logs" class="logs"></pre>
-      </div>
-
-      <div class="card settings-card">
-        <div class="card-title">Настройки</div>
-        <label class="field">
-          <span>Стратегия DPI</span>
-          <select id="setStrategy"></select>
-        </label>
-        <label class="field">
-          <span>Порт mihomo (mixed)</span>
-          <input id="setPort" type="number" min="1024" max="65535" />
-        </label>
-        <label class="field">
-          <span>MASQUE SNI</span>
-          <input id="setMasqueSni" type="text" placeholder="www.apple.com" spellcheck="false" autocomplete="off" />
-        </label>
-        <label class="field">
-          <span>Домены через туннель</span>
-          <textarea id="setProxyDomains" rows="2" spellcheck="false" autocomplete="off" placeholder="example.com, *.example.org"></textarea>
-        </label>
-        <label class="field">
-          <span>Домены напрямую (мимо туннеля)</span>
-          <textarea id="setDirectDomains" rows="2" spellcheck="false" autocomplete="off" placeholder="my-bank.ru"></textarea>
-        </label>
-        <label class="field">
-          <span>Приложения через туннель (exe)</span>
-          <textarea id="setProxyApps" rows="2" spellcheck="false" autocomplete="off" placeholder="Telegram.exe, chrome.exe"></textarea>
-        </label>
-        <label class="field">
-          <span>Приложения напрямую (exe)</span>
-          <textarea id="setDirectApps" rows="2" spellcheck="false" autocomplete="off" placeholder="qbittorrent.exe"></textarea>
-        </label>
-        <label class="check">
-          <input id="setTun" type="checkbox" />
-          <span>Системный TUN (Wintun) вместо системного прокси — для AWG / MASQUE / Гибрида (нужен UAC; в гибриде 2 запроса UAC)</span>
-        </label>
-        <label class="check">
-          <input id="setAutostart" type="checkbox" />
-          <span>Запускать при входе в Windows</span>
-        </label>
-        <button id="btnSave" class="btn btn-primary">Сохранить</button>
-        <button id="btnCheckUpdates" class="btn btn-ghost" title="Сравнить установленные движки с последними релизами GitHub (результат — в журнале)">Проверить обновления движков</button>
-        <button id="btnUpdateEngines" class="btn btn-ghost" title="Скачать последние совместимые версии mihomo / warpscout / tg-ws-proxy-rs (zapret остаётся 1.10.4). Активный режим будет отключён.">Обновить движки</button>
-        <div class="hint">Порт должен быть свободен: если Clash Verge держит 7897 — смените здесь или закройте Verge. Списки доменов, SNI и стратегия применяются после переподключения.</div>
+        <pre id="logs" class="logs" role="log" aria-live="off" tabindex="0"></pre>
       </div>
     </section>
 
-    <footer class="footer">Mila MVP-1 · один клиент вместо зоопарка скриптов</footer>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </main>
 
   <script src="app.js"></script>
