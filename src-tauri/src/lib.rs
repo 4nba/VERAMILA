@@ -8,6 +8,7 @@
 //! - `canary`: end-to-end probes (Gemini, OpenAI, YouTube, Discord, GitHub, egress)
 //! - `profile` / `settings` / `paths`: data & configuration
 
+pub mod autostart;
 pub mod canary;
 pub mod dpi;
 pub mod mihomo;
@@ -105,6 +106,14 @@ pub fn run() {
     let orch = Orchestrator::new(data_dir, runtime_dir);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            // Second launch: bring the existing window to front instead of fighting over ports/files.
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
         .manage(AppState(Mutex::new(orch)))
         .invoke_handler(tauri::generate_handler![
             get_state,

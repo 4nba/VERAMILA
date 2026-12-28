@@ -141,7 +141,8 @@ impl Orchestrator {
         }
         match profile::ensure_warp_profile(&self.data_dir) {
             Ok(n) => self.log("INFO", &format!("WARP AWG профиль: {n} прокси ({})", profile::profile_path(&self.data_dir).display())),
-            Err(e) => self.runtime_issues.push(e),
+            // Not a runtime issue: DPI / Telegram work without WARP; bootstrap-warp.ps1 creates the profile.
+            Err(e) => self.log("WARN", &format!("WARP AWG недоступен: {e}")),
         }
         match profile::ensure_relay_provider(&self.data_dir) {
             Some(p) => self.log("INFO", &format!("AI-релеи (RELAY-EXIT): {}", p.display())),
@@ -439,9 +440,37 @@ impl Orchestrator {
     }
 
     pub fn save_settings(&mut self, new_settings: Settings) -> Result<(), String> {
+        let old = self.settings.clone();
         self.settings = new_settings.sanitize();
         self.settings.save(&self.data_dir).map_err(|e| e.to_string())?;
-        self.log("INFO", &format!("настройки сохранены (стратегия DPI: {}, порт: {})", self.settings.dpi_strategy, self.settings.mihomo_port));
+        if old.autostart != self.settings.autostart || self.settings.autostart {
+            match crate::autostart::apply(self.settings.autostart) {
+                Ok(()) => self.log(
+                    "INFO",
+                    if self.settings.autostart {
+                        "автозапуск при входе в Windows включён"
+                    } else {
+                        "автозапуск при входе в Windows выключен"
+                    },
+                ),
+                Err(e) => self.log("WARN", &format!("не удалось изменить автозапуск: {e}")),
+            }
+        }
+        self.log(
+            "INFO",
+            &format!(
+                "настройки сохранены (стратегия DPI: {}, порт: {}, MASQUE SNI: {})",
+                self.settings.dpi_strategy, self.settings.mihomo_port, self.settings.masque_sni
+            ),
+        );
+        let routing_changed = old.mihomo_port != self.settings.mihomo_port
+            || old.masque_sni != self.settings.masque_sni
+            || old.proxy_domains != self.settings.proxy_domains
+            || old.direct_domains != self.settings.direct_domains
+            || old.dpi_strategy != self.settings.dpi_strategy;
+        if routing_changed && self.status == "connected" {
+            self.log("INFO", "изменения применятся после переподключения (ВЫКЛ → ВКЛ)");
+        }
         Ok(())
     }
 

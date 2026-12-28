@@ -23,6 +23,9 @@ pub struct Settings {
     /// User domains forced DIRECT (DOMAIN-SUFFIX,<d>,DIRECT).
     #[serde(default)]
     pub direct_domains: Vec<String>,
+    /// Launch Mila at Windows logon (HKCU\...\Run value "Mila").
+    #[serde(default)]
+    pub autostart: bool,
 }
 
 pub const DEFAULT_MASQUE_SNI: &str = "www.apple.com";
@@ -37,6 +40,7 @@ impl Default for Settings {
             masque_sni: DEFAULT_MASQUE_SNI.to_string(),
             proxy_domains: Vec::new(),
             direct_domains: Vec::new(),
+            autostart: false,
         }
     }
 }
@@ -54,6 +58,13 @@ pub fn sanitize_domains(input: &[String]) -> Vec<String> {
         }
         if let Some(pos) = d.find('/') {
             d.truncate(pos);
+        }
+        // Strip an explicit port ("example.com:8443").
+        if let Some((host, port)) = d.rsplit_once(':')
+            && !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+        {
+            d = host.to_string();
         }
         if let Some(rest) = d.strip_prefix("*.") {
             d = rest.to_string();
@@ -139,8 +150,10 @@ mod tests {
             "a.b".into(),
             "nodot".into(),
             "*.Example.com".into(),
+            "port.example:8443".into(),
+            "https://path.example:443/x".into(),
         ]);
-        assert_eq!(got, vec!["example.com", "sub.example.com", "a.b"]);
+        assert_eq!(got, vec!["example.com", "sub.example.com", "a.b", "port.example", "path.example"]);
         let many: Vec<String> = (0..250).map(|i| format!("d{i}.example.com")).collect();
         assert_eq!(sanitize_domains(&many).len(), 200);
     }
@@ -160,6 +173,7 @@ mod tests {
             masque_sni: "bad sni!".into(),
             proxy_domains: vec!["*.Foo.com".into(), "bad!".into()],
             direct_domains: vec!["https://Bar.org/x".into()],
+            autostart: true,
         };
         let fixed = bad.sanitize();
         assert_eq!(fixed.mode, "awg");
@@ -184,6 +198,7 @@ mod tests {
             masque_sni: "www.apple.com".into(),
             proxy_domains: vec!["example.com".into()],
             direct_domains: vec!["direct.example".into()],
+            autostart: true,
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);

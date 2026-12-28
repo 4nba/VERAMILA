@@ -135,8 +135,13 @@ pub fn masque_account_path(data_dir: &Path) -> PathBuf {
 }
 
 /// Ensures `data_dir/masque-account.json` exists (imported from WARPSCOUT on first use).
+/// On a clean PC (no WARPSCOUT) `scripts/bootstrap-warp.ps1` writes the warpscout account
+/// into the data dir itself — that location is checked as a fallback source.
 pub fn ensure_masque_account(data_dir: &Path) -> Result<MasqueAccount, String> {
-    ensure_masque_account_from(data_dir, &default_warpscout_dir())
+    match ensure_masque_account_from(data_dir, &default_warpscout_dir()) {
+        Ok(a) => Ok(a),
+        Err(_) => ensure_masque_account_from(data_dir, data_dir),
+    }
 }
 
 pub fn ensure_masque_account_from(data_dir: &Path, ws_dir: &Path) -> Result<MasqueAccount, String> {
@@ -244,6 +249,29 @@ proxies:
         // second call reads the cached file
         let again = ensure_masque_account_from(&dir, Path::new(r"Z:\definitely-missing")).expect("cached");
         assert_eq!(acct, again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_masque_account_from_data_dir_bootstrap() {
+        let ws = PathBuf::from(r"C:\projects\WARPSCOUT");
+        let src = if ws.join("warpscout-account-new.json").is_file() {
+            ws.join("warpscout-account-new.json")
+        } else {
+            ws.join("warpscout-account.json")
+        };
+        if !src.is_file() {
+            eprintln!("skip: local WARPSCOUT account not found");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mila-masque-data-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Simulate scripts/bootstrap-warp.ps1 on a clean PC: account lives in the data dir.
+        std::fs::copy(&src, dir.join("warpscout-account.json")).unwrap();
+        let acct = ensure_masque_account_from(&dir, &dir).expect("bootstrap import from data dir");
+        assert!(!acct.private_key.is_empty() && !acct.public_key.is_empty());
+        assert!(dir.join("masque-account.json").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

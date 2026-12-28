@@ -1,0 +1,64 @@
+# fetch-runtime.ps1 — скачивает движки из апстрим-релизов GitHub и раскладывает их
+# в .\runtime (через prepare-runtime.ps1). Нужен на чистой машине, где нет локальных
+# C:\Zapret и C:\projects\WARPSCOUT. Версии закреплены; при желании обновите параметры.
+[CmdletBinding()]
+param(
+  [string]$MihomoVersion   = 'v1.19.36',
+  [string]$ZapretVersion   = '1.10.4',
+  [string]$WarpscoutVersion = '0.19.0'
+)
+
+$ErrorActionPreference = 'Stop'
+$root  = Split-Path -Parent $PSScriptRoot
+$cache = Join-Path $env:TEMP 'mila-runtime-fetch'
+New-Item -ItemType Directory -Force -Path $cache | Out-Null
+
+function Get-RemoteFile([string]$url, [string]$dest) {
+  if (Test-Path -LiteralPath $dest) { Write-Host "cached: $dest"; return }
+  Write-Host "download: $url"
+  Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing
+}
+
+function Expand-Clean([string]$zip, [string]$dir) {
+  if (Test-Path -LiteralPath $dir) { Remove-Item -Recurse -Force -LiteralPath $dir }
+  Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+}
+
+# --- 1. mihomo (compatible build: без требования AVX) ---
+$mz = Join-Path $cache "mihomo-$MihomoVersion.zip"
+Get-RemoteFile "https://github.com/MetaCubeX/mihomo/releases/download/$MihomoVersion/mihomo-windows-amd64-compatible-$MihomoVersion.zip" $mz
+$md = Join-Path $cache "mihomo-$MihomoVersion"
+Expand-Clean $mz $md
+$mexe = Get-ChildItem -LiteralPath $md -Recurse -Filter 'mihomo*.exe' | Select-Object -First 1
+if (-not $mexe) { throw "mihomo.exe не найден в архиве $mz" }
+$msrc = Join-Path $md 'mihomo.exe'
+Copy-Item -LiteralPath $mexe.FullName -Destination $msrc -Force
+
+# --- 2. zapret bundle (Flowseal, поколение winws.exe 1.10.4 — формат стратегий, который парсит prepare-runtime.ps1) ---
+$zz = Join-Path $cache "zapret-$ZapretVersion.zip"
+Get-RemoteFile "https://github.com/Flowseal/zapret-discord-youtube/releases/download/$ZapretVersion/zapret-discord-youtube-$ZapretVersion.zip" $zz
+$zd = Join-Path $cache "zapret-$ZapretVersion"
+Expand-Clean $zz $zd
+$zsrc = $null
+if (Test-Path -LiteralPath (Join-Path $zd 'general.bat')) { $zsrc = $zd }
+else {
+  $hit = Get-ChildItem -LiteralPath $zd -Directory | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'general.bat') } | Select-Object -First 1
+  if ($hit) { $zsrc = $hit.FullName }
+}
+if (-not $zsrc) { throw "в архиве zapret не найден general.bat" }
+if (-not (Test-Path -LiteralPath (Join-Path $zsrc 'bin\winws.exe'))) {
+  throw "в $zsrc нет bin\winws.exe — вероятно, это уже zapret2-сборка (winws2.exe), она пока не поддерживается парсером стратегий"
+}
+
+# --- 3. warpscout ---
+$wz = Join-Path $cache "warpscout-$WarpscoutVersion.zip"
+Get-RemoteFile "https://github.com/vernette/warpscout/releases/download/v$WarpscoutVersion/warpscout_${WarpscoutVersion}_windows_amd64.zip" $wz
+$wd = Join-Path $cache "warpscout-$WarpscoutVersion"
+Expand-Clean $wz $wd
+$wexe = Get-ChildItem -LiteralPath $wd -Recurse -Filter 'warpscout.exe' | Select-Object -First 1
+if (-not $wexe) { throw "warpscout.exe не найден в архиве $wz" }
+
+# prepare-runtime также скачает tg-ws-proxy-rs v2.9.1 (sha256 закреплён) и разложит стратегии.
+& (Join-Path $PSScriptRoot 'prepare-runtime.ps1') -MihomoSrc $msrc -WarpscoutSrc $wexe.FullName -ZapretSrc $zsrc
+Write-Host ''
+Write-Host 'runtime обновлён из апстрим-релизов GitHub.'

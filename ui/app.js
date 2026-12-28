@@ -62,6 +62,7 @@
     $('#setMasqueSni').value = data.settings.masque_sni || 'www.apple.com';
     $('#setProxyDomains').value = (data.settings.proxy_domains || []).join('\n');
     $('#setDirectDomains').value = (data.settings.direct_domains || []).join('\n');
+    $('#setAutostart').checked = !!data.settings.autostart;
     if (MODES.some((m) => m.id === data.settings.mode && !m.soon)) {
       selectedMode = data.settings.mode;
     }
@@ -325,6 +326,7 @@
       masque_sni: ($('#setMasqueSni').value || '').trim() || data.settings.masque_sni,
       proxy_domains: parseDomainList($('#setProxyDomains').value),
       direct_domains: parseDomainList($('#setDirectDomains').value),
+      autostart: !!$('#setAutostart').checked,
     };
     const btn = $('#btnSave');
     try {

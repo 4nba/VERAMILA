@@ -150,7 +150,7 @@ fn build_engine_config(
 ) -> Result<String, String> {
     let names = crate::profile::proxy_names(proxies);
     if names.is_empty() {
-        return Err("в профиле нет WARP AWG прокси".into());
+        return Err("в профиле нет прокси (WARP AWG / MASQUE)".into());
     }
 
     let mut root = Mapping::new();

@@ -104,4 +104,31 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
 
 - TUN-режим (Wintun) для per-domain/per-app маршрутизации без системного прокси.
 - Живой AI-выход (upc-релеи недоступны; альтернатива — Smart-DNS/SNI-proxy или VPN Gate).
-- Установщик/служба Windows, автозапуск, трей.
+- Установщик/служба Windows, трей.
+- Поддержка zapret2/winws2 (Flowseal 2.x) в парсере стратегий.
+
+## Переносимость, установка на другой ПК, обновления (28.12.2026)
+
+Подробно: [docs/PORTABILITY_AND_UPDATES.md](docs/PORTABILITY_AND_UPDATES.md).
+
+- **Портативная сборка**: `scripts\make-dist.ps1` → `dist\Mila-0.1.0-win64.zip` (~57 МБ):
+  `mila.exe`, `mila-dpi.exe`, `runtime\` (mihomo 1.19.36, zapret winws 1.10.4 + стратегии,
+  warpscout 0.19.0, tg-ws-proxy-rs 2.9.1), `scripts\`, `INSTALL.txt`.
+  На другом ПК: распаковать и запустить `mila.exe` — DPI, Telegram-прокси и канарейки
+  работают сразу; для WARP AWG/MASQUE — скопировать `%APPDATA%\Mila` со старого ПК
+  или выполнить `scripts\bootstrap-warp.ps1` (регистрирует WARP-аккаунт через
+  `warpscout register` и генерирует `warp-awg.yaml` через
+  `warpscout scan -p awg31 -conf ... -conf-type mihomo`; формат проверен).
+- **Онлайн-загрузка движков на чистой машине**: `scripts\fetch-runtime.ps1` качает
+  закреплённые релизы (mihomo v1.19.36 compatible, Flowseal 1.10.4, warpscout 0.19.0,
+  tg-ws-proxy-rs v2.9.1 с sha256) и раскладывает `runtime\` (проверено: обновило
+  mihomo 1.19.35 → 1.19.36, тесты 35/35 зелёные).
+- **Автозапуск при входе в Windows** — галочка в настройках (HKCU\...\Run, значение
+  `Mila`), юнит-тест реестра; **сингл-инстанс** (повторный запуск фокусирует окно).
+- **Автообновление**: встроенного фонового автообновления пока **нет** (нет
+  собственного релиз-канала/подписи; движки обновляются скриптом
+  `fetch-runtime.ps1` вручную). План внедрения и риски — в
+  `docs/PORTABILITY_AND_UPDATES.md`.
+- **Проверка**: `cargo test` — **35 passed**, clippy чисто, release-сборка собрана,
+  портативный комплект проверен запуском из `dist\Mila` с чистыми `%APPDATA%`
+  (в т.ч. сценарий без WARPSCOUT — приложение стартует, пишет понятные WARN в лог).
