@@ -1,0 +1,13 @@
+# build output
+target/
+src-tauri/target/
+dist/
+node_modules/
+
+# engines (fetched by scripts/prepare-runtime.ps1)
+runtime/
+
+# local state / logs / secrets
+*.log
+.env
+/secrets/
