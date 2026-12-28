@@ -163,6 +163,7 @@
     $('#btnCanaries').disabled = !connected || busy;
     $('#btnAutopick').disabled = busy || starting;
     $('#btnCheckUpdates').disabled = busy || starting;
+    $('#btnUpdateEngines').disabled = busy || starting;
     $('#btnAutopick').textContent = st === 'starting' && data.mode === 'dpi' && /Автопилот/i.test(data.detail || '') ? 'Подбираю…' : 'Автопилот DPI';
     $('#canariesAt').textContent = data.canaries_at ? 'обновлено в ' + data.canaries_at : '';
     renderCanaries();
@@ -333,6 +334,23 @@
     }
   }
 
+  async function onUpdateEnginesClick() {
+    if (busy || !data) return;
+    busy = true;
+    render();
+    try {
+      data = await invoke('update_engines');
+      render();
+    } catch (e) {
+      console.error('update_engines failed', e);
+      alert('Обновление движков: ' + e);
+    } finally {
+      busy = false;
+      render();
+      await refresh();
+    }
+  }
+
   async function onSaveClick() {
     if (!data) return;
     const settings = {
@@ -367,6 +385,7 @@
     $('#btnTg').addEventListener('click', onTgClick);
     $('#btnSave').addEventListener('click', onSaveClick);
     $('#btnCheckUpdates').addEventListener('click', onCheckUpdatesClick);
+    $('#btnUpdateEngines').addEventListener('click', onUpdateEnginesClick);
     refresh();
     setInterval(refresh, 1300);
   });

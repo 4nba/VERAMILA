@@ -29,9 +29,16 @@ use tauri::Manager;
 pub struct AppState(pub Mutex<Orchestrator>);
 
 #[tauri::command]
-fn get_state(state: tauri::State<'_, AppState>) -> Result<RuntimeState, String> {
-    let mut o = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
-    Ok(o.snapshot())
+async fn get_state(app: tauri::AppHandle) -> Result<RuntimeState, String> {
+    // spawn_blocking: long operations (DPI autopilot, engine update) hold the state
+    // mutex; polling must never block the Tauri main/event-loop thread.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut o = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
+        Ok(o.snapshot())
+    })
+    .await
+    .map_err(|e| format!("state task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -71,10 +78,15 @@ async fn run_canaries(app: tauri::AppHandle) -> Result<RuntimeState, String> {
 }
 
 #[tauri::command]
-fn save_settings(state: tauri::State<'_, AppState>, settings: Settings) -> Result<RuntimeState, String> {
-    let mut o = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
-    o.save_settings(settings)?;
-    Ok(o.snapshot())
+async fn save_settings(app: tauri::AppHandle, settings: Settings) -> Result<RuntimeState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut o = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
+        o.save_settings(settings)?;
+        Ok(o.snapshot())
+    })
+    .await
+    .map_err(|e| format!("save settings task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -113,6 +125,18 @@ async fn check_updates(app: tauri::AppHandle) -> Result<RuntimeState, String> {
     .map_err(|e| format!("update check task failed: {e}"))?
 }
 
+#[tauri::command]
+async fn update_engines(app: tauri::AppHandle) -> Result<RuntimeState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut o = state.0.lock().map_err(|_| "state lock poisoned".to_string())?;
+        o.update_engines_to_latest()?;
+        Ok(o.snapshot())
+    })
+    .await
+    .map_err(|e| format!("update engines task failed: {e}"))?
+}
+
 pub fn run() {
     let data_dir = paths::data_dir();
     let runtime_dir = paths::runtime_dir();
@@ -136,7 +160,8 @@ pub fn run() {
             save_settings,
             set_tg,
             autopick_dpi,
-            check_updates
+            check_updates,
+            update_engines
         ])
         .build(tauri::generate_context!())
         .expect("error while building Mila")

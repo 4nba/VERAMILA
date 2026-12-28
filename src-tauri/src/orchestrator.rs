@@ -673,6 +673,55 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// One-click engine update: stops active engines/sidecars, then runs
+    /// `scripts/fetch-runtime.ps1 -Latest` (latest compatible mihomo / warpscout / tg-ws-proxy-rs;
+    /// zapret stays on the pinned winws.exe generation).
+    pub fn update_engines_to_latest(&mut self) -> Result<(), String> {
+        let exe_dir = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "не удалось определить каталог приложения".to_string())?;
+        let script = crate::engines::find_fetch_script(&exe_dir)
+            .ok_or_else(|| "не найден scripts\\fetch-runtime.ps1 рядом с приложением (запустите из папки проекта или распакованной сборки)".to_string())?;
+
+        // Everything that locks files in runtime/ must be stopped before replacing them.
+        if self.status == "connected" || self.status == "error" || self.mihomo_child.is_some() || self.dpi_expected {
+            self.stop_engines();
+        }
+        self.status = "stopped".into();
+        self.active_mode.clear();
+        self.proxy_port = None;
+        self.stop_tg_inner();
+        self.detail = "Обновление движков…".into();
+        self.log("INFO", &format!("обновление движков: {} -Latest (может занять пару минут)…", script.display()));
+
+        match crate::engines::run_fetch_latest(&script, Duration::from_secs(420)) {
+            Ok(out) => {
+                let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                for line in lines.iter().rev().take(14).collect::<Vec<_>>().into_iter().rev() {
+                    self.log("INFO", &format!("updater: {line}"));
+                }
+                let v = crate::engines::installed(&self.runtime_dir);
+                self.log(
+                    "OK",
+                    &format!(
+                        "движки обновлены: mihomo {} · zapret {} · warpscout {} · tg-ws-proxy {}",
+                        v.mihomo, v.zapret, v.warpscout, v.tgws
+                    ),
+                );
+                self.detail = "Отключено".into();
+                self.check_runtime();
+                Ok(())
+            }
+            Err(e) => {
+                self.detail = "Отключено".into();
+                self.log("ERROR", &format!("обновление движков: {e}"));
+                Err(e)
+            }
+        }
+    }
+
     pub fn shutdown(&mut self) {
         self.stop_tg_inner();
         self.stop_engines();
@@ -846,6 +895,37 @@ mod tests {
         assert!(!snap.tg.running);
         assert!(snap.tg.link.is_empty());
         assert!(snap.logs.iter().any(|l| l.contains("Telegram-прокси запущен")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One-click engine update: runs scripts/fetch-runtime.ps1 -Latest through Rust.
+    #[test]
+    fn smoke_update_engines_to_latest() {
+        let dir = std::env::temp_dir().join(format!("mila-orch-upd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Settings {
+            mode: "awg".into(),
+            dpi_strategy: "default".into(),
+            mihomo_port: free_port(),
+            controller_port: free_port(),
+            ..Settings::default()
+        };
+        s.save(&dir).unwrap();
+        let mut o = Orchestrator::new(dir.clone(), paths::runtime_dir());
+        o.update_engines_to_latest().expect("update engines to latest");
+        let snap = o.snapshot();
+        assert!(
+            snap.logs.iter().any(|l| l.contains("движки обновлены")),
+            "logs: {:?}",
+            snap.logs.iter().rev().take(14).collect::<Vec<_>>()
+        );
+        let v = crate::engines::installed(&paths::runtime_dir());
+        assert!(
+            !v.mihomo.is_empty() && !v.warpscout.is_empty() && !v.tgws.is_empty() && !v.zapret.is_empty(),
+            "engines.json manifest incomplete: {v:?}"
+        );
+        assert_eq!(snap.status, "stopped");
+        assert!(snap.runtime_issues.is_empty(), "issues: {:?}", snap.runtime_issues);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

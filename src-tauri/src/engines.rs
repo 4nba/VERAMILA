@@ -5,8 +5,8 @@
 //! done by `scripts/fetch-runtime.ps1` (pinned, reviewed versions) — Mila never
 //! replaces binaries automatically from the network.
 
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -188,9 +188,101 @@ pub fn check_updates(runtime_dir: &Path) -> Result<Vec<EngineUpdate>, String> {
     Ok(out)
 }
 
+/// Finds `scripts/fetch-runtime.ps1` walking up from `start_dir` (exe dir in dev and dist layouts).
+pub fn find_fetch_script(start_dir: &Path) -> Option<PathBuf> {
+    let mut dir = Some(start_dir);
+    while let Some(d) = dir {
+        let cand = d.join("scripts").join("fetch-runtime.ps1");
+        if cand.is_file() {
+            return Some(cand);
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+fn tail_chars(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let skip = s.chars().count() - max;
+        format!("…{}", s.chars().skip(skip).collect::<String>())
+    }
+}
+
+/// Runs `powershell -File <script> -Latest` and returns its combined output on success.
+/// The caller must stop processes that lock files in `runtime/` (mihomo, tg-ws-proxy) first.
+pub fn run_fetch_latest(script: &Path, timeout: Duration) -> Result<String, String> {
+    let root = script.parent().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.arg("-NoProfile")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-File")
+        .arg(script)
+        .arg("-Latest");
+    cmd.current_dir(&root).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    // If the parent environment came from PowerShell 7, Windows PowerShell 5.1 would inherit
+    // pwsh's PSModulePath and may load incompatible built-in modules (e.g. Expand-Archive).
+    cmd.env_remove("PSModulePath");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("не удалось запустить powershell: {e}"))?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = child.wait_with_output().map_err(|e| e.to_string())?;
+                let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+                let err = String::from_utf8_lossy(&out.stderr);
+                if !err.trim().is_empty() {
+                    text.push_str("\n[stderr]\n");
+                    text.push_str(&err);
+                }
+                if status.success() {
+                    return Ok(text);
+                }
+                return Err(format!("fetch-runtime.ps1 завершился с {status}: {}", tail_chars(&text, 700)));
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if started.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("обновление движков не завершилось за отведённое время".into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_fetch_script_in_ancestor() {
+        let base = std::env::temp_dir().join(format!("mila-engines-script-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let scripts = base.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(scripts.join("fetch-runtime.ps1"), "# test").unwrap();
+        let deep = base.join("src-tauri").join("target").join("release");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert_eq!(find_fetch_script(&deep), Some(scripts.join("fetch-runtime.ps1")));
+        // dist layout: scripts next to the exe
+        assert_eq!(find_fetch_script(&base), Some(scripts.join("fetch-runtime.ps1")));
+        let elsewhere = std::env::temp_dir().join(format!("mila-engines-noscript-{}", std::process::id()));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let _ = find_fetch_script(&elsewhere); // may be None or unrelated; must not panic
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+    }
 
     #[test]
     fn version_comparison() {

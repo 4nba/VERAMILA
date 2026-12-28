@@ -99,7 +99,7 @@ if (Test-Path -LiteralPath $tgwsDst) {
     throw "tg-ws-proxy-rs sha256 mismatch: $sha"
   }
   if (Test-Path -LiteralPath $tgwsEx) { Remove-Item -Recurse -Force -LiteralPath $tgwsEx }
-  Expand-Archive -LiteralPath $tgwsZip -DestinationPath $tgwsEx -Force
+  Expand-Archive -LiteralPath $tgwsZip -DestinationPath $tgwsEx
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $tgwsDst) | Out-Null
   Copy-Item -LiteralPath (Join-Path $tgwsEx 'tg-ws-proxy.exe') -Destination $tgwsDst -Force
   Write-Host "ok: $tgwsDst"

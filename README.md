@@ -137,6 +137,15 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
   поддерживается парсером, остаёмся на 1.10.4» и не применяется. Живой тест:
   mihomo 1.19.36 / warpscout 0.19.0 / tg-ws-proxy-rs 2.9.1 — актуальны,
   zapret 1.10.4 → 2.0.0 (не auto).
+- **Обновление движков в один клик**: кнопка «Обновить движки» — приложение
+  останавливает активный режим и Telegram-прокси и запускает
+  `scripts\fetch-runtime.ps1 -Latest` (последние совместимые релизы mihomo /
+  warpscout / tg-ws-proxy-rs; zapret закреплён на 1.10.4), затем перечитывает
+  `engines.json` и проверяет окружение. Проверено smoke-тестом
+  `smoke_update_engines_to_latest` (Rust → PowerShell → runtime → engines.json).
+  Попутно исправлено: дочерний `powershell.exe` получает очищенный
+  `PSModulePath` (иначе из pwsh 7 наследуются несовместимые модули) и
+  `Expand-Archive` без `-Force` (2-аргументная перегрузка работает везде).
 - **Проверка**: `cargo test` — **35 passed**, clippy чисто, release-сборка собрана,
   портативный комплект проверен запуском из `dist\Mila` с чистыми `%APPDATA%`
   (в т.ч. сценарий без WARPSCOUT — приложение стартует, пишет понятные WARN в лог).
