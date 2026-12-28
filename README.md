@@ -105,7 +105,29 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
 - TUN-режим (Wintun) для per-domain/per-app маршрутизации без системного прокси.
 - Живой AI-выход (upc-релеи недоступны; альтернатива — Smart-DNS/SNI-proxy или VPN Gate).
 - Установщик/служба Windows, трей.
-- Поддержка zapret2/winws2 (Flowseal 2.x) в парсере стратегий.
+- Живая проверка DPI на winws2 (нужен клик UAC; парсер и рантайм уже готовы).
+
+## Поддержка zapret2 / winws2 (Flowseal 2.x) — 28.12.2026
+
+- `prepare-runtime.ps1` сам определяет поколение zapret по `bin\winws.exe` (1.x) или
+  `bin\winws2.exe` (2.x). Для 2.x копируются `winws2.exe`, `cygwin1.dll`,
+  `lua\*`, `bin\*.bin`, `lists\*`; парсер .bat понимает `--lua-init=@"%LUA%..."`,
+  значения в кавычках с пробелами (`--name="Domain Quic"`), пустые строки внутри
+  переносов `^`, выбрасывает `%YoutubeWS*%`/`%GameFilter*%`/`*-user.txt`.
+  Плейсхолдеры: `{BIN}`→`bin\`, `{LISTS}`→`lists\`, `{LUA}`→`lua\`.
+- `dpi.rs`: `engine_exe()` и `mila-dpi.exe` используют `winws.exe` или `winws2.exe`
+  (что лежит в `runtime\zapret`), `resolve_args` разворачивает `{LUA}`.
+- Проверено на Flowseal 2.0.0 (сборка в temp-runtime): обе стратегии дают 57 args
+  без `%`-остатков — `--wf-tcp-out=...`, `--lua-init=@{LUA}blobs.lua`,
+  `--name=Domain Quic`, `--lua-desync=fake:blob=quic_google:repeats=6` и т.д.
+- По умолчанию комплект остаётся на zapret **1.10.4** (winws.exe, живой DPI на нём
+  уже проверялся). Переключение на 2.0.0:
+  `scripts\fetch-runtime.ps1 -ZapretVersion 2.0.0` (обратно — `-ZapretVersion 1.10.4`).
+  `winws2.exe` требует elevation (манифест requireAdministrator) — запускается
+  через тот же UAC-хелпер `mila-dpi.exe`; живой DPI-прогон на winws2 требует
+  UAC-клика пользователя.
+- Проверка обновлений: zapret 2.0.0 показывается с пометкой «смена поколения DPI
+  вручную» (кнопка «Обновить движки» `-Latest` zapret не меняет).
 
 ## Переносимость, установка на другой ПК, обновления (28.12.2026)
 

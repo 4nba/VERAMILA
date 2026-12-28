@@ -656,7 +656,7 @@ impl Orchestrator {
                 self.log(
                     "OK",
                     &format!(
-                        "доступно обновление {}: {} → {} (обновить: scripts\\fetch-runtime.ps1): {}",
+                        "доступно обновление {}: {} → {} (кнопка «Обновить движки» / scripts\\fetch-runtime.ps1 -Latest): {}",
                         u.engine, u.installed, u.latest, u.asset_url
                     ),
                 );

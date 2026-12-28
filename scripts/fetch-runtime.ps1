@@ -71,8 +71,8 @@ else {
   if ($hit) { $zsrc = $hit.FullName }
 }
 if (-not $zsrc) { throw "в архиве zapret не найден general.bat" }
-if (-not (Test-Path -LiteralPath (Join-Path $zsrc 'bin\winws.exe'))) {
-  throw "в $zsrc нет bin\winws.exe — вероятно, это уже zapret2-сборка (winws2.exe), она пока не поддерживается парсером стратегий"
+if (-not (Test-Path -LiteralPath (Join-Path $zsrc 'bin\winws.exe')) -and -not (Test-Path -LiteralPath (Join-Path $zsrc 'bin\winws2.exe'))) {
+  throw "в $zsrc нет ни bin\winws.exe (1.x), ни bin\winws2.exe (2.x)"
 }
 
 # --- 3. warpscout ---

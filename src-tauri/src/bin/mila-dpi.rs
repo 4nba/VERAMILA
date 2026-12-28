@@ -76,14 +76,19 @@ fn parse_args() -> (u32, PathBuf, PathBuf) {
     (parent, job, run_dir)
 }
 
-/// Locates `<runtime>/zapret` relative to this executable (never via environment variables).
+fn has_engine(dir: &Path) -> bool {
+    dir.join("winws.exe").is_file() || dir.join("winws2.exe").is_file()
+}
+
+/// Locates `<runtime>/zapret` (zapret 1.x `winws.exe` or zapret2 `winws2.exe`) relative to
+/// this executable (never via environment variables).
 fn find_zapret_dir() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = exe.parent().ok_or_else(|| "cannot resolve helper directory".to_string())?;
     let mut anc = dir.to_path_buf();
     for _ in 0..6 {
         let cand = anc.join("runtime").join("zapret");
-        if cand.join("winws.exe").is_file() {
+        if has_engine(&cand) {
             return Ok(cand);
         }
         if !anc.pop() {
@@ -91,10 +96,10 @@ fn find_zapret_dir() -> Result<PathBuf, String> {
         }
     }
     let direct = dir.join("zapret");
-    if direct.join("winws.exe").is_file() {
+    if has_engine(&direct) {
         return Ok(direct);
     }
-    Err(format!("winws.exe не найден рядом с helper (искал runtime\\zapret от {})", dir.display()))
+    Err(format!("winws.exe/winws2.exe не найдены рядом с helper (искал runtime\\zapret от {})", dir.display()))
 }
 
 #[cfg(windows)]
@@ -321,8 +326,14 @@ fn run() -> i32 {
             return 1;
         }
     };
+    // Pin whichever engine generation is staged: zapret 1.x (winws.exe) or zapret2 (winws2.exe).
+    let engine = if zapret_dir.join("winws.exe").is_file() {
+        zapret_dir.join("winws.exe")
+    } else {
+        zapret_dir.join("winws2.exe")
+    };
     let job = DpiJob {
-        exe: zapret_dir.join("winws.exe").to_string_lossy().to_string(),
+        exe: engine.to_string_lossy().to_string(),
         cwd: zapret_dir.to_string_lossy().to_string(),
         run_dir: run_dir.to_string_lossy().to_string(),
         log_path: run_dir.join("winws.log").to_string_lossy().to_string(),

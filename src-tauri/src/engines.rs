@@ -160,13 +160,17 @@ pub fn check_updates(runtime_dir: &Path) -> Result<Vec<EngineUpdate>, String> {
         }
         ok_count += 1;
 
-        // zapret 2.x switched to winws2/zapret2 (Lua strategies) — the strategy parser in
-        // Mila targets winws.exe (1.10.x), so a 2.x release is reported but not auto-applied.
+        // zapret 2.x switched to winws2/zapret2 (Lua strategies). Mila can install and run it
+        // (prepare-runtime supports both engines), but switching the DPI engine generation is a
+        // deliberate manual step — `-Latest` keeps the pinned 1.10.x.
         let mut auto_capable = true;
         let mut note = String::new();
         if *engine == "zapret" && latest.starts_with("2.") && !current.starts_with("2.") {
             auto_capable = false;
-            note = "2.x использует winws2/zapret2 — парсер стратегий Mila его пока не поддерживает, остаёмся на 1.10.4".to_string();
+            note = format!(
+                "2.x = winws2/zapret2; смена поколения DPI вручную: scripts\\fetch-runtime.ps1 -ZapretVersion {} (проверьте канарейки DPI)",
+                latest
+            );
         }
         let update_available = !current.is_empty() && version_gt(&latest, &current);
         if current.is_empty() {

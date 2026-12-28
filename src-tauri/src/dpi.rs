@@ -94,17 +94,31 @@ pub fn load_strategy(runtime_dir: &Path, id: &str) -> Result<Strategy, String> {
     Ok(strategies[0].clone())
 }
 
-/// Replaces `{BIN}` / `{LISTS}` placeholders with paths relative to the zapret runtime dir.
+/// Replaces `{BIN}` / `{LISTS}` / `{LUA}` placeholders with paths relative to the zapret runtime dir.
 pub fn resolve_args(args: &[String]) -> Vec<String> {
     args.iter()
-        .map(|a| a.replace("{BIN}", "bin\\").replace("{LISTS}", "lists\\"))
+        .map(|a| {
+            a.replace("{BIN}", "bin\\")
+                .replace("{LISTS}", "lists\\")
+                .replace("{LUA}", "lua\\")
+        })
         .collect()
+}
+
+/// DPI engine executable present in `runtime/zapret`: `winws.exe` (zapret 1.x) or
+/// `winws2.exe` (zapret2 / Flowseal 2.x). Defaults to `winws.exe` when neither exists
+/// (the elevated helper independently pins the real engine next to itself).
+pub fn engine_exe(runtime_dir: &Path) -> PathBuf {
+    let zdir = runtime_dir.join("zapret");
+    let w1 = zdir.join("winws.exe");
+    let w2 = zdir.join("winws2.exe");
+    if !w1.is_file() && w2.is_file() { w2 } else { w1 }
 }
 
 pub fn build_job(runtime_dir: &Path, data_dir: &Path, strategy: &Strategy) -> DpiJob {
     let zdir = runtime_dir.join("zapret");
     DpiJob {
-        exe: zdir.join("winws.exe").to_string_lossy().to_string(),
+        exe: engine_exe(runtime_dir).to_string_lossy().to_string(),
         cwd: zdir.to_string_lossy().to_string(),
         args: resolve_args(&strategy.args),
         run_dir: crate::paths::run_dir(data_dir).to_string_lossy().to_string(),
@@ -119,7 +133,7 @@ pub fn build_job(runtime_dir: &Path, data_dir: &Path, strategy: &Strategy) -> Dp
 pub fn build_autopick_job(runtime_dir: &Path, data_dir: &Path, strategies: &[Strategy]) -> DpiJob {
     let zdir = runtime_dir.join("zapret");
     DpiJob {
-        exe: zdir.join("winws.exe").to_string_lossy().to_string(),
+        exe: engine_exe(runtime_dir).to_string_lossy().to_string(),
         cwd: zdir.to_string_lossy().to_string(),
         args: Vec::new(),
         run_dir: crate::paths::run_dir(data_dir).to_string_lossy().to_string(),
@@ -232,8 +246,9 @@ mod tests {
         assert!(ids.contains(&"default"), "ids: {ids:?}");
         assert!(ids.contains(&"alt6"), "ids: {ids:?}");
         for s in &strategies {
-            assert!(s.args.iter().all(|a| !a.contains("%GameFilter") && !a.contains("-user.txt")));
-            assert!(s.args.iter().any(|a| a.starts_with("--wf-tcp=")));
+            assert!(s.args.iter().all(|a| !a.contains('%') && !a.contains("-user.txt")));
+            // 1.x uses --wf-tcp=, 2.x (winws2) uses --wf-tcp-out=
+            assert!(s.args.iter().any(|a| a.starts_with("--wf-tcp")));
             assert!(s.args.iter().any(|a| a == "--new"));
         }
         let df = load_strategy(&rt, "default").unwrap();
@@ -248,13 +263,21 @@ mod tests {
         let data = std::env::temp_dir().join(format!("mila-dpi-job-test-{}", std::process::id()));
         let st = load_strategy(&rt, "default").unwrap();
         let job = build_job(&rt, &data, &st);
-        assert!(job.exe.ends_with("winws.exe"));
+        let exe_name = Path::new(&job.exe).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(exe_name == "winws.exe" || exe_name == "winws2.exe", "unexpected engine: {exe_name}");
+        assert_eq!(Path::new(&job.exe).to_string_lossy(), engine_exe(&rt).to_string_lossy());
         assert!(job.cwd.ends_with("zapret"));
-        assert!(job.args.iter().all(|a| !a.contains("{BIN}") && !a.contains("{LISTS}")));
-        assert!(job.args.iter().any(|a| a.contains("bin\\quic_initial_www_google_com.bin")));
+        assert!(job.args.iter().all(|a| !a.contains('{') && !a.contains('}')));
         assert!(job.args.iter().any(|a| a.contains("lists\\list-general.txt")));
-        assert!(job.args.iter().any(|a| a == "--wf-udp=443,19294-19344,50000-50100"));
+        assert!(job.args.iter().any(|a| a.starts_with("--wf-udp")));
         assert!(job.autopick.is_empty());
+        // placeholder resolution: all three placeholders map to relative runtime subdirs
+        let resolved = resolve_args(&[
+            "{BIN}a.bin".into(),
+            "{LISTS}l.txt".into(),
+            "--lua-init=@{LUA}blobs.lua".into(),
+        ]);
+        assert_eq!(resolved, vec!["bin\\a.bin", "lists\\l.txt", "--lua-init=@lua\\blobs.lua"]);
         let p = write_job(&data, &job).unwrap();
         let back: DpiJob = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(back.args, job.args);

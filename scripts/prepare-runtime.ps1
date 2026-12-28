@@ -1,15 +1,20 @@
-# prepare-runtime.ps1 — раскладывает движки в .\runtime из локальных источников.
-# PS 5.1-совместим. Исходники можно переопределить параметрами.
+# prepare-runtime.ps1 — раскладывает движки в .\runtime (или -RuntimeDir) из локальных источников.
+# PS 5.1-совместим. Поддерживает оба поколения zapret:
+#   * 1.x — bin\winws.exe   (Flowseal 1.10.x, стратегии без Lua)
+#   * 2.x — bin\winws2.exe  (Flowseal 2.x / zapret2: cygwin1.dll, lua\, --lua-init/--lua-desync)
 [CmdletBinding()]
 param(
   [string]$MihomoSrc   = 'C:\projects\WARPSCOUT\mihomo-lab\mihomo.exe',
   [string]$WarpscoutSrc = 'C:\projects\WARPSCOUT\warpscout.exe',
-  [string]$ZapretSrc   = 'C:\Zapret'
+  [string]$ZapretSrc   = 'C:\Zapret',
+  [string]$RuntimeDir  = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $root = Split-Path -Parent $PSScriptRoot
+$rt = if ($RuntimeDir -ne '') { $RuntimeDir } else { Join-Path $root 'runtime' }
+New-Item -ItemType Directory -Force -Path $rt | Out-Null
 
 function Copy-IfExists([string]$src, [string]$dst) {
   if (-not (Test-Path -LiteralPath $src)) { Write-Host "SKIP (missing): $src"; return }
@@ -19,31 +24,51 @@ function Copy-IfExists([string]$src, [string]$dst) {
   Write-Host "ok: $dst"
 }
 
-function Convert-BatToStrategy([string]$batPath, [string]$id, [string]$name) {
+# Splits a Windows command line into argv, honoring "quoted values with spaces" and
+# keeping flag=value as one token (--name="Domain Quic" -> --name=Domain Quic).
+function Split-Args([string]$s) {
+  $tokens = New-Object System.Collections.ArrayList
+  $cur = New-Object System.Text.StringBuilder
+  $inQ = $false
+  foreach ($ch in $s.ToCharArray()) {
+    if ($ch -eq '"') { $inQ = -not $inQ; continue }
+    if (-not $inQ -and [char]::IsWhiteSpace($ch)) {
+      if ($cur.Length -gt 0) { [void]$tokens.Add($cur.ToString()); $cur.Clear() | Out-Null }
+    } else {
+      [void]$cur.Append($ch)
+    }
+  }
+  if ($cur.Length -gt 0) { [void]$tokens.Add($cur.ToString()) }
+  return @($tokens.ToArray())
+}
+
+function Convert-BatToStrategy([string]$batPath, [string]$id, [string]$name, [string]$engineExe) {
   $lines = Get-Content -LiteralPath $batPath -Encoding UTF8
   $cmd = ''
   $acc = $null
   foreach ($line in $lines) {
     $t = $line.TrimEnd()
     if ($null -eq $acc) {
-      if ($t -match 'winws\.exe') {
+      if ($t -match [regex]::Escape($engineExe)) {
         if ($t.EndsWith('^')) { $acc = $t.Substring(0, $t.Length - 1).Trim() } else { $cmd = $t }
       }
     } else {
+      # пустые строки внутри многострочного переноса (^) — встречаются в .bat 2.0.0
+      if ($t.Trim() -eq '') { continue }
       if ($t.EndsWith('^')) { $acc = $acc + ' ' + $t.Substring(0, $t.Length - 1).Trim() }
       else { $acc = $acc + ' ' + $t; $cmd = $acc }
     }
     if ($cmd -ne '') { break }
   }
-  if ($cmd -eq '') { throw "winws.exe line not found in $batPath" }
+  if ($cmd -eq '') { throw "$engineExe line not found in $batPath" }
 
-  $idx = $cmd.IndexOf('winws.exe')
-  $rest = $cmd.Substring($idx + 'winws.exe'.Length).Trim()
-  $rest = $rest.Trim('"').Trim()
-  $rest = $rest.Replace('"', '')
-  $tokens = @($rest -split '\s+' | Where-Object { $_ -ne '' })
+  $idx = $cmd.IndexOf($engineExe)
+  $rest = $cmd.Substring($idx + $engineExe.Length).Trim()
+  # за закрывающей кавычкой пути к exe ("%BIN%winws2.exe") может остаться лишняя кавычка
+  $rest = $rest.TrimStart('"').Trim()
+  $tokens = Split-Args $rest
 
-  # split into clauses by --new, drop game-filter clauses and user-list tokens
+  # split into clauses by --new
   $clauses = @(); $cur = New-Object System.Collections.ArrayList
   foreach ($tok in $tokens) {
     if ($tok -eq '--new') {
@@ -62,8 +87,11 @@ function Convert-BatToStrategy([string]$batPath, [string]$id, [string]$name) {
       $t = $tok
       # хвост ,%GameFilterTCP%/%GameFilterUDP% в списке портов --wf-tcp/--wf-udp — отрезаем
       if ($t -match ',%GameFilter\w+%?$') { $t = $t -replace ',%GameFilter\w+%?$', '' }
+      # самостоятельные переменные батника (%YoutubeWSOptions%, %YoutubeWSProfile% и т.п.) — пустые по умолчанию
+      if ($t -match '^%[A-Za-z0-9_]+%$') { continue }
       if ($t -match '-user\.txt$') { continue }
-      $t = $t.Replace('%BIN%', '{BIN}').Replace('%LISTS%', '{LISTS}')
+      $t = $t.Replace('%BIN%', '{BIN}').Replace('%LISTS%', '{LISTS}').Replace('%LUA%', '{LUA}')
+      if ($t.Contains('%')) { throw "unresolved batch variable in $batPath : $t" }
       $clean += $t
     }
     if ($drop -or $clean.Count -eq 0) { continue }
@@ -82,11 +110,11 @@ function Convert-BatToStrategy([string]$batPath, [string]$id, [string]$name) {
 }
 
 # 1. mihomo
-Copy-IfExists $MihomoSrc (Join-Path $root 'runtime\mihomo\mihomo.exe')
+Copy-IfExists $MihomoSrc (Join-Path $rt 'mihomo\mihomo.exe')
 # 2. warpscout
-Copy-IfExists $WarpscoutSrc (Join-Path $root 'runtime\warpscout\warpscout.exe')
+Copy-IfExists $WarpscoutSrc (Join-Path $rt 'warpscout\warpscout.exe')
 # 3. Telegram proxy: tg-ws-proxy-rs (MIT, Rust) — single exe, release v2.9.1, sha256 pinned
-$tgwsDst = Join-Path $root 'runtime\tgws\tg-ws-proxy.exe'
+$tgwsDst = Join-Path $rt 'tgws\tg-ws-proxy.exe'
 if (Test-Path -LiteralPath $tgwsDst) {
   Write-Host "ok: $tgwsDst (already present)"
 } else {
@@ -105,20 +133,44 @@ if (Test-Path -LiteralPath $tgwsDst) {
   Write-Host "ok: $tgwsDst"
 }
 
-# 4. zapret: winws + WinDivert + fakes + lists
-$zr = Join-Path $root 'runtime\zapret'
-New-Item -ItemType Directory -Force -Path (Join-Path $zr 'bin'), (Join-Path $zr 'lists'), (Join-Path $zr 'strategies') | Out-Null
-foreach ($f in 'winws.exe', 'WinDivert.dll', 'WinDivert64.sys') {
-  Copy-IfExists (Join-Path $ZapretSrc "bin\$f") (Join-Path $zr $f)
+# 4. zapret: определяем поколение (winws.exe 1.x или winws2.exe 2.x)
+$zr = Join-Path $rt 'zapret'
+$binDir = Join-Path $ZapretSrc 'bin'
+$hasW1 = Test-Path -LiteralPath (Join-Path $binDir 'winws.exe')
+$hasW2 = Test-Path -LiteralPath (Join-Path $binDir 'winws2.exe')
+if ($hasW1) {
+  $engineExe = 'winws.exe'; $zapretGen = 'zapret 1.x (winws.exe)'
+} elseif ($hasW2) {
+  $engineExe = 'winws2.exe'; $zapretGen = 'zapret2 (winws2.exe)'
+} else {
+  throw "в $binDir нет ни winws.exe, ни winws2.exe"
 }
-Get-ChildItem -LiteralPath (Join-Path $ZapretSrc 'bin') -Filter '*.bin' | ForEach-Object {
-  Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $zr 'bin') -Force
+Write-Host "zapret source: $ZapretSrc -> $zapretGen"
+
+New-Item -ItemType Directory -Force -Path $zr, (Join-Path $zr 'bin'), (Join-Path $zr 'lists'), (Join-Path $zr 'strategies') | Out-Null
+# чистим remnants прошлого поколения, чтобы не смешивать движок и стратегии
+Get-ChildItem -LiteralPath $zr -Filter 'winws*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+Get-ChildItem -LiteralPath (Join-Path $zr 'strategies') -Filter '*.json' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath (Join-Path $zr 'lua')) { Remove-Item -Recurse -Force -LiteralPath (Join-Path $zr 'lua') }
+$cyg = Join-Path $zr 'cygwin1.dll'
+if (Test-Path -LiteralPath $cyg) { Remove-Item -Force -LiteralPath $cyg }
+
+foreach ($f in $engineExe, 'WinDivert.dll', 'WinDivert64.sys', 'cygwin1.dll') {
+  Copy-IfExists (Join-Path $binDir $f) (Join-Path $zr $f)
 }
-Write-Host "ok: zapret/bin/*.bin copied"
+$bins = @(Get-ChildItem -LiteralPath $binDir -Filter '*.bin' -ErrorAction SilentlyContinue)
+foreach ($b in $bins) { Copy-Item -LiteralPath $b.FullName -Destination (Join-Path $zr 'bin') -Force }
+Write-Host "ok: zapret/bin/*.bin copied ($($bins.Count))"
+if ($engineExe -eq 'winws2.exe') {
+  $luaSrc = Join-Path $ZapretSrc 'lua'
+  if (-not (Test-Path -LiteralPath $luaSrc)) { throw "в $ZapretSrc нет каталога lua (нужен для winws2)" }
+  Copy-Item -LiteralPath $luaSrc -Destination (Join-Path $zr 'lua') -Recurse -Force
+  Write-Host "ok: zapret/lua copied ($((Get-ChildItem -LiteralPath (Join-Path $zr 'lua') -File).Count) files)"
+}
 foreach ($f in 'list-general.txt', 'list-google.txt', 'list-exclude.txt', 'ipset-exclude.txt') {
   Copy-IfExists (Join-Path $ZapretSrc "lists\$f") (Join-Path $zr "lists\$f")
 }
-# полный ipset лежит в .backup (рабочий ipset-all.txt в C:\Zapret урезан до одного IP)
+# полный ipset лежит в .backup (рабочий ipset-all.txt бывает урезан до одного IP)
 $ipsetFull = Join-Path $ZapretSrc 'lists\ipset-all.txt.backup'
 if (Test-Path -LiteralPath $ipsetFull) {
   Copy-IfExists $ipsetFull (Join-Path $zr 'lists\ipset-all.txt')
@@ -126,13 +178,13 @@ if (Test-Path -LiteralPath $ipsetFull) {
   Copy-IfExists (Join-Path $ZapretSrc 'lists\ipset-all.txt') (Join-Path $zr 'lists\ipset-all.txt')
 }
 
-# 5. strategy presets
+# 5. strategy presets (general.bat / general (ALT6).bat; формат аргументов зависит от поколения)
 $presets = @(
-  @{ id = 'default'; name = 'Zapret default (fake + multisplit)'; bat = (Join-Path $ZapretSrc 'general.bat') },
-  @{ id = 'alt6';    name = 'Zapret ALT6';                       bat = (Join-Path $ZapretSrc 'general (ALT6).bat') }
+  @{ id = 'default'; name = "Zapret default ($($engineExe -replace '\.exe$',''))"; bat = (Join-Path $ZapretSrc 'general.bat') },
+  @{ id = 'alt6';    name = "Zapret ALT6 ($($engineExe -replace '\.exe$',''))";    bat = (Join-Path $ZapretSrc 'general (ALT6).bat') }
 )
 foreach ($p in $presets) {
-  $s = Convert-BatToStrategy -batPath $p.bat -id $p.id -name $p.name
+  $s = Convert-BatToStrategy -batPath $p.bat -id $p.id -name $p.name -engineExe $engineExe
   $json = $s | ConvertTo-Json -Depth 6
   $out = Join-Path $zr "strategies\$($p.id).json"
   [System.IO.File]::WriteAllText($out, $json, $utf8NoBom)
@@ -140,10 +192,10 @@ foreach ($p in $presets) {
 }
 
 # 6. engines.json — установленные версии движков (читается Mila для проверки обновлений)
-$mihomoLine = ((& (Join-Path $root 'runtime\mihomo\mihomo.exe') -v 2>&1 | Select-Object -First 1) -join ' ')
+$mihomoLine = ((& (Join-Path $rt 'mihomo\mihomo.exe') -v 2>&1 | Select-Object -First 1) -join ' ')
 $mihomoVer = if ($mihomoLine -match 'v(\d+\.\d+\.\d+)') { $Matches[1] } else { '' }
-$warpscoutVer = (((& (Join-Path $root 'runtime\warpscout\warpscout.exe') version 2>&1 | Select-Object -First 1) -join ' ').Trim() -replace '^v', '')
-$tgwsRaw = (((& (Join-Path $root 'runtime\tgws\tg-ws-proxy.exe') --version 2>&1 | Select-Object -First 1) -join ' ').Trim())
+$warpscoutVer = (((& (Join-Path $rt 'warpscout\warpscout.exe') version 2>&1 | Select-Object -First 1) -join ' ').Trim() -replace '^v', '')
+$tgwsRaw = (((& (Join-Path $rt 'tgws\tg-ws-proxy.exe') --version 2>&1 | Select-Object -First 1) -join ' ').Trim())
 $tgwsVer = if ($tgwsRaw -match '(\d+\.\d+\.\d+)') { $Matches[1] } else { $tgwsRaw }
 $zapretVer = ''
 $zver = Join-Path $ZapretSrc 'version.txt'
@@ -161,8 +213,8 @@ if (Test-Path -LiteralPath $zver) {
   }
 }
 $engines = [ordered]@{ mihomo = $mihomoVer; zapret = $zapretVer; warpscout = $warpscoutVer; tgws = $tgwsVer }
-[System.IO.File]::WriteAllText((Join-Path $root 'runtime\engines.json'), ($engines | ConvertTo-Json), $utf8NoBom)
+[System.IO.File]::WriteAllText((Join-Path $rt 'engines.json'), ($engines | ConvertTo-Json), $utf8NoBom)
 
 Write-Host ''
 Write-Host '--- runtime summary ---'
-Write-Host ("mihomo {0} · zapret {1} · warpscout {2} · tg-ws-proxy {3}" -f $mihomoVer, $zapretVer, $warpscoutVer, $tgwsVer)
+Write-Host ("mihomo {0} · zapret {1} ({2}) · warpscout {3} · tg-ws-proxy {4}" -f $mihomoVer, $zapretVer, $engineExe, $warpscoutVer, $tgwsVer)
