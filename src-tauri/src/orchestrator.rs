@@ -147,6 +147,10 @@ impl Orchestrator {
             Some(p) => self.log("INFO", &format!("AI-релеи (RELAY-EXIT): {}", p.display())),
             None => self.log("WARN", "AI-релеи (upc-openai.yaml) не найдены — AI-домены пойдут через WARP-AUTO"),
         }
+        match profile::ensure_masque_account(&self.data_dir) {
+            Ok(_) => self.log("INFO", &format!("MASQUE-аккаунт готов (SNI {})", self.settings.masque_sni)),
+            Err(e) => self.log("WARN", &format!("MASQUE: {e}")),
+        }
         self.tg_available = tgproxy::available(&self.runtime_dir);
         if self.tg_available {
             let tg = tgproxy::load_or_create_settings(&self.data_dir);
@@ -171,7 +175,8 @@ impl Orchestrator {
         }
     }
 
-    fn start_mihomo(&mut self) -> Result<(), String> {
+    /// Shared mihomo launcher: port checks, spawn, wait for controller API, enable system proxy.
+    fn spawn_mihomo_with(&mut self, cfg: &Path, label: &str) -> Result<(), String> {
         let port = self.settings.mihomo_port;
         let cport = self.settings.controller_port;
         if !port_free(port) {
@@ -180,16 +185,9 @@ impl Orchestrator {
         if !port_free(cport) {
             return Err(format!("порт {cport} (controller) занят — смените порт в настройках"));
         }
-        let n = profile::ensure_warp_profile(&self.data_dir)?;
-        let proxies = profile::load_proxies(&self.data_dir)?;
-        let relay = profile::ensure_relay_provider(&self.data_dir);
-        let cfg = mihomo::write_config(&self.data_dir, &self.settings, &proxies, relay.as_deref())?;
         let log_path = paths::logs_dir(&self.data_dir).join("mihomo.log");
-        let mut child = mihomo::spawn(&cfg, &self.runtime_dir, &log_path)?;
-        self.log(
-            "INFO",
-            &format!("mihomo запущен (pid {}, AWG-прокси: {n}, AI-релеи: {})", child.id(), if relay.is_some() { "да" } else { "нет" }),
-        );
+        let mut child = mihomo::spawn(cfg, &self.runtime_dir, &log_path)?;
+        self.log("INFO", &format!("mihomo запущен ({label}, pid {})", child.id()));
         if let Err(e) = mihomo::wait_ready(cport, Duration::from_secs(25)) {
             mihomo::stop_child(&mut child);
             let tail = mihomo::tail_log(&log_path, 700);
@@ -203,6 +201,34 @@ impl Orchestrator {
         self.mihomo_child = Some(child);
         self.log("INFO", &format!("mihomo готов: mixed :{port}, controller :{cport}; системный прокси → 127.0.0.1:{port}"));
         Ok(())
+    }
+
+    fn start_mihomo(&mut self) -> Result<(), String> {
+        let n = profile::ensure_warp_profile(&self.data_dir)?;
+        let proxies = profile::load_proxies(&self.data_dir)?;
+        let relay = profile::ensure_relay_provider(&self.data_dir);
+        let cfg = mihomo::write_config(&self.data_dir, &self.settings, &proxies, relay.as_deref())?;
+        self.log(
+            "INFO",
+            &format!("WARP AWG: {n} прокси, AI-релеи: {}", if relay.is_some() { "да" } else { "нет" }),
+        );
+        self.spawn_mihomo_with(&cfg, "WARP AWG")
+    }
+
+    fn start_masque(&mut self) -> Result<(), String> {
+        let acct = profile::ensure_masque_account(&self.data_dir)?;
+        let relay = profile::ensure_relay_provider(&self.data_dir);
+        let cfg = mihomo::write_masque_config(&self.data_dir, &self.settings, &acct, relay.as_deref())?;
+        self.log(
+            "INFO",
+            &format!(
+                "WARP MASQUE: {} эндпоинтов, SNI {}, AI-релеи: {}",
+                mihomo::MASQUE_ENDPOINTS.len(),
+                self.settings.masque_sni,
+                if relay.is_some() { "да" } else { "нет" }
+            ),
+        );
+        self.spawn_mihomo_with(&cfg, "WARP MASQUE")
     }
 
     fn start_dpi_helper(&mut self) -> Result<(), String> {
@@ -282,10 +308,7 @@ impl Orchestrator {
     /// Connects the given mode ("dpi" | "awg" | "hybrid"). On failure everything is rolled back.
     pub fn connect(&mut self, mode: &str) -> Result<(), String> {
         let mode = mode.trim().to_ascii_lowercase();
-        if mode == "masque" {
-            return Err("Режим MASQUE появится в MVP-2 (usque / mihomo masque).".into());
-        }
-        if !matches!(mode.as_str(), "dpi" | "awg" | "hybrid") {
+        if !matches!(mode.as_str(), "dpi" | "awg" | "hybrid" | "masque") {
             return Err(format!("неизвестный режим: {mode}"));
         }
         if self.status == "connected" || self.status == "error" || self.mihomo_child.is_some() || self.dpi_expected {
@@ -303,6 +326,7 @@ impl Orchestrator {
         let res = match mode.as_str() {
             "dpi" => self.start_dpi_helper(),
             "awg" => self.start_mihomo(),
+            "masque" => self.start_masque(),
             "hybrid" => self.start_mihomo().and_then(|_| self.start_dpi_helper()),
             _ => unreachable!(),
         };
@@ -315,6 +339,7 @@ impl Orchestrator {
                 self.detail = match mode.as_str() {
                     "dpi" => "DPI · zapret (winws + WinDivert)".to_string(),
                     "awg" => format!("WARP AWG · mihomo :{}", self.settings.mihomo_port),
+                    "masque" => format!("WARP MASQUE · mihomo :{} (SNI {})", self.settings.mihomo_port, self.settings.masque_sni),
                     _ => format!("Гибрид · mihomo :{} + zapret DPI", self.settings.mihomo_port),
                 };
                 self.proxy_port = if mode == "dpi" { None } else { Some(self.settings.mihomo_port) };
@@ -634,14 +659,76 @@ mod tests {
     }
 
     #[test]
-    fn masque_is_not_available_in_mvp1() {
-        let dir = std::env::temp_dir().join(format!("mila-orch-masque-{}", std::process::id()));
+    fn unknown_mode_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("mila-orch-bogus-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut o = Orchestrator::new(dir.clone(), paths::runtime_dir());
-        let err = o.connect("masque").unwrap_err();
-        assert!(err.contains("MVP-2"), "{err}");
+        let err = o.connect("bogus").unwrap_err();
+        assert!(err.contains("неизвестный режим"), "{err}");
         assert_eq!(o.status, "stopped");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Real smoke test for WARP MASQUE mode (mihomo `type: masque` outbounds, H3 + H2).
+    #[test]
+    fn smoke_masque_connect_canaries_disconnect() {
+        let ws = std::path::Path::new(r"C:\projects\WARPSCOUT");
+        if !ws.join("warpscout-account-new.json").is_file() && !ws.join("warpscout-account.json").is_file() {
+            eprintln!("skip: local WARPSCOUT masque account not found");
+            return;
+        }
+        if !paths::runtime_dir().join("mihomo").join("mihomo.exe").is_file() {
+            eprintln!("skip: mihomo.exe not staged");
+            return;
+        }
+        // SAFETY: same convention as the AWG smoke test — system proxy stays untouched.
+        unsafe { std::env::set_var("MILA_DISABLE_SYSPROXY", "1") };
+
+        let dir = std::env::temp_dir().join(format!("mila-orch-masque-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Settings {
+            mode: "masque".into(),
+            dpi_strategy: "default".into(),
+            mihomo_port: free_port(),
+            controller_port: free_port(),
+            masque_sni: "www.apple.com".into(),
+            ..Settings::default()
+        };
+        s.save(&dir).unwrap();
+
+        let mut o = Orchestrator::new(dir.clone(), paths::runtime_dir());
+        assert!(o.runtime_issues.is_empty(), "runtime issues: {:?}", o.runtime_issues);
+
+        if let Err(e) = o.connect("masque") {
+            eprintln!("connect masque failed: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            unsafe { std::env::remove_var("MILA_DISABLE_SYSPROXY") };
+            panic!("connect masque failed");
+        }
+        assert_eq!(o.status, "connected");
+        assert_eq!(o.active_mode, "masque");
+        assert!(o.mihomo_child.is_some());
+        assert!(o.proxy_port == Some(s.mihomo_port));
+
+        o.run_canaries().expect("canaries via masque");
+        let snap = o.snapshot();
+        assert_eq!(snap.canaries.len(), 5);
+        println!("--- canaries (masque) ---");
+        for c in &snap.canaries {
+            println!("{} via {} -> ok={} status={:?} {}ms {}", c.name, c.via, c.ok, c.status, c.ms, c.note);
+        }
+        println!("egress: {:?}", snap.egress);
+        assert!(snap.egress.as_ref().map(|e| !e.error.is_empty() || !e.loc.is_empty()).unwrap_or(false));
+        assert!(snap.canaries.iter().any(|c| c.ok), "at least one MASQUE canary must pass: {:?}", snap.canaries);
+        assert!(snap.logs.iter().any(|l| l.contains("WARP MASQUE")));
+
+        o.disconnect();
+        assert_eq!(o.status, "stopped");
+        assert!(o.mihomo_child.is_none());
+        assert_eq!(o.active_mode, "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        unsafe { std::env::remove_var("MILA_DISABLE_SYSPROXY") };
     }
 
     #[test]
@@ -662,7 +749,14 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("mila-orch-tg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let s = Settings { mode: "awg".into(), dpi_strategy: "default".into(), mihomo_port: free_port(), controller_port: free_port() };
+        let s = Settings {
+            mode: "awg".into(),
+            dpi_strategy: "default".into(),
+            mihomo_port: free_port(),
+            controller_port: free_port(),
+            masque_sni: "www.apple.com".into(),
+            ..Settings::default()
+        };
         s.save(&dir).unwrap();
 
         let mut o = Orchestrator::new(dir.clone(), paths::runtime_dir());
@@ -715,7 +809,14 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("mila-orch-smoke-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let s = Settings { mode: "awg".into(), dpi_strategy: "default".into(), mihomo_port: free_port(), controller_port: free_port() };
+        let s = Settings {
+            mode: "awg".into(),
+            dpi_strategy: "default".into(),
+            mihomo_port: free_port(),
+            controller_port: free_port(),
+            masque_sni: "www.apple.com".into(),
+            ..Settings::default()
+        };
         s.save(&dir).unwrap();
 
         let mut o = Orchestrator::new(dir.clone(), paths::runtime_dir());

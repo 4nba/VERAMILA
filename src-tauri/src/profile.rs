@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 
 fn default_warpscout_dir() -> PathBuf {
@@ -121,6 +122,69 @@ pub fn ensure_relay_provider_from(data_dir: &Path, ws_dir: &Path) -> Option<Path
     Some(target)
 }
 
+/// MASQUE device credentials extracted from a warpscout account file.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MasqueAccount {
+    pub private_key: String,
+    pub public_key: String,
+    pub ip: String,
+}
+
+pub fn masque_account_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("masque-account.json")
+}
+
+/// Ensures `data_dir/masque-account.json` exists (imported from WARPSCOUT on first use).
+pub fn ensure_masque_account(data_dir: &Path) -> Result<MasqueAccount, String> {
+    ensure_masque_account_from(data_dir, &default_warpscout_dir())
+}
+
+pub fn ensure_masque_account_from(data_dir: &Path, ws_dir: &Path) -> Result<MasqueAccount, String> {
+    let target = masque_account_path(data_dir);
+    if let Ok(t) = std::fs::read_to_string(&target)
+        && let Ok(a) = serde_json::from_str::<MasqueAccount>(&t)
+        && !a.private_key.is_empty()
+        && !a.public_key.is_empty()
+    {
+        return Ok(a);
+    }
+    let mut tried = Vec::new();
+    for name in ["warpscout-account-new.json", "warpscout-account.json"] {
+        let src = ws_dir.join(name);
+        tried.push(src.display().to_string());
+        let Ok(text) = std::fs::read_to_string(&src) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        let Some(m) = v.get("masque") else { continue };
+        let Some(pk) = m.get("private_key").and_then(|x| x.as_str()) else { continue };
+        let Some(pubk) = m.get("peer_public_key").and_then(|x| x.as_str()) else { continue };
+        // mihomo expects the raw base64 SPKI body (no PEM armor / line breaks).
+        let pub_clean: String = pubk
+            .replace("-----BEGIN PUBLIC KEY-----", "")
+            .replace("-----END PUBLIC KEY-----", "")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let ip = m
+            .get("ipv4")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("172.16.0.2")
+            .to_string();
+        if pk.is_empty() || pub_clean.is_empty() {
+            continue;
+        }
+        let acct = MasqueAccount { private_key: pk.to_string(), public_key: pub_clean, ip };
+        std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+        let body = serde_json::to_string_pretty(&acct).map_err(|e| e.to_string())?;
+        std::fs::write(&target, body).map_err(|e| e.to_string())?;
+        return Ok(acct);
+    }
+    Err(format!(
+        "MASQUE-аккаунт не найден: нет секции \"masque\" в {}. Зарегистрируйте аккаунт: warpscout register",
+        tried.join("; ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +225,35 @@ proxies:
         let got = extract_wireguard_proxies(&doc);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].get("name").and_then(|v| v.as_str()), Some("WG-1"));
+    }
+
+    #[test]
+    fn imports_masque_account_from_local_warpscout() {
+        let ws = PathBuf::from(r"C:\projects\WARPSCOUT");
+        if !ws.join("warpscout-account-new.json").is_file() && !ws.join("warpscout-account.json").is_file() {
+            eprintln!("skip: local WARPSCOUT account not found");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mila-masque-acct-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let acct = ensure_masque_account_from(&dir, &ws).expect("masque account");
+        assert!(!acct.private_key.is_empty());
+        assert!(!acct.public_key.is_empty());
+        assert!(!acct.public_key.contains("BEGIN") && !acct.public_key.contains('\n'));
+        assert!(!acct.ip.is_empty());
+        // second call reads the cached file
+        let again = ensure_masque_account_from(&dir, Path::new(r"Z:\definitely-missing")).expect("cached");
+        assert_eq!(acct, again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_masque_account_reports_error() {
+        let dir = std::env::temp_dir().join("mila-masque-acct-missing-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let res = ensure_masque_account_from(&dir, &dir);
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("MASQUE-аккаунт не найден"));
     }
 
     #[test]

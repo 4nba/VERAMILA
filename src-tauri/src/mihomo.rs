@@ -83,11 +83,71 @@ fn names_list(names: &[String]) -> Value {
     Value::Sequence(names.iter().map(|x| s(x)).collect())
 }
 
-/// Builds the full mihomo YAML profile for AWG/Hybrid mode.
+/// Cloudflare MASQUE endpoints for WARP (name, server, port, transport).
+/// "h3" = CONNECT-IP over QUIC (mihomo default, `network` key omitted),
+/// "h2" = CONNECT-IP over TCP (`network: h2`). Verified reachable through RU DPI
+/// with SNI `www.apple.com`.
+pub const MASQUE_ENDPOINTS: &[(&str, &str, u16, &str)] = &[
+    ("MASQUE-H3-A", "162.159.198.2", 443, "h3"),
+    ("MASQUE-H3-B", "162.159.198.2", 1701, "h3"),
+    ("MASQUE-H3-C", "162.159.198.1", 4500, "h3"),
+    ("MASQUE-H3-D", "162.159.198.1", 443, "h3"),
+    ("MASQUE-H2-A", "162.159.198.2", 1701, "h2"),
+    ("MASQUE-H2-B", "162.159.198.1", 443, "h2"),
+    ("MASQUE-H2-C", "162.159.199.70", 443, "h2"),
+    ("MASQUE-H2-D", "162.159.198.239", 8443, "h2"),
+];
+
+/// Builds mihomo `type: masque` proxy entries from the imported MASQUE device account.
+pub fn build_masque_proxies(acct: &crate::profile::MasqueAccount, sni: &str) -> Vec<Value> {
+    MASQUE_ENDPOINTS
+        .iter()
+        .map(|(name, server, port, transport)| {
+            let mut m = Mapping::new();
+            m.insert(s("name"), s(name));
+            m.insert(s("type"), s("masque"));
+            m.insert(s("server"), s(server));
+            m.insert(s("port"), num(*port as i64));
+            if *transport == "h2" {
+                m.insert(s("network"), s("h2"));
+            }
+            m.insert(s("sni"), s(sni));
+            m.insert(s("private-key"), s(&acct.private_key));
+            m.insert(s("public-key"), s(&acct.public_key));
+            m.insert(s("ip"), s(&acct.ip));
+            m.insert(s("udp"), Value::Bool(true));
+            Value::Mapping(m)
+        })
+        .collect()
+}
+
+/// Builds the full mihomo YAML profile for AWG/Hybrid mode (primary group `WARP-AUTO`).
 ///
 /// `relay_provider` is a path to a file provider (e.g. upc-openai.yaml with foreign
-/// relays). When present, AI domains are routed to `RELAY-EXIT`; otherwise to `WARP-AUTO`.
+/// relays). When present, AI domains are routed to `AI-EXIT` (`RELAY-EXIT` → `WARP-AUTO`
+/// fallback); otherwise straight to `WARP-AUTO`.
 pub fn build_config(settings: &Settings, proxies: &[Value], relay_provider: Option<&Path>) -> Result<String, String> {
+    build_engine_config(settings, proxies, relay_provider, "WARP-AUTO", 5000)
+}
+
+/// Builds the mihomo YAML profile for MASQUE mode (primary group `MASQUE-AUTO`).
+pub fn build_masque_config(
+    settings: &Settings,
+    acct: &crate::profile::MasqueAccount,
+    relay_provider: Option<&Path>,
+) -> Result<String, String> {
+    let proxies = build_masque_proxies(acct, &settings.masque_sni);
+    // Cold MASQUE handshakes can take >5 s on a throttled link — give url-test 8 s.
+    build_engine_config(settings, &proxies, relay_provider, "MASQUE-AUTO", 8000)
+}
+
+fn build_engine_config(
+    settings: &Settings,
+    proxies: &[Value],
+    relay_provider: Option<&Path>,
+    main_group: &str,
+    group_timeout_ms: i64,
+) -> Result<String, String> {
     let names = crate::profile::proxy_names(proxies);
     if names.is_empty() {
         return Err("в профиле нет WARP AWG прокси".into());
@@ -153,13 +213,13 @@ pub fn build_config(settings: &Settings, proxies: &[Value], relay_provider: Opti
 
     // Groups.
     let warp_auto = map(vec![
-        ("name", s("WARP-AUTO")),
+        ("name", s(main_group)),
         ("type", s("url-test")),
         ("proxies", names_list(&names)),
         ("url", s("https://www.gstatic.com/generate_204")),
         ("expected-status", num(204)),
         ("interval", num(180)),
-        ("timeout", num(5000)),
+        ("timeout", num(group_timeout_ms)),
         ("tolerance", num(20)),
         ("lazy", Value::Bool(false)),
     ]);
@@ -179,7 +239,7 @@ pub fn build_config(settings: &Settings, proxies: &[Value], relay_provider: Opti
         groups.push(map(vec![
             ("name", s("AI-EXIT")),
             ("type", s("fallback")),
-            ("proxies", str_list(&["RELAY-EXIT", "WARP-AUTO"])),
+            ("proxies", Value::Sequence(vec![s("RELAY-EXIT"), s(main_group)])),
             ("url", s("https://api.openai.com/v1/models")),
             ("expected-status", num(401)),
             ("interval", num(300)),
@@ -190,7 +250,7 @@ pub fn build_config(settings: &Settings, proxies: &[Value], relay_provider: Opti
     root.insert(s("proxy-groups"), Value::Sequence(groups));
 
     // Rules.
-    let ai_target = if relay.is_some() { "AI-EXIT" } else { "WARP-AUTO" };
+    let ai_target = if relay.is_some() { "AI-EXIT" } else { main_group };
     let mut rules: Vec<Value> = vec![
         s("PROCESS-NAME,warpscout.exe,DIRECT"),
         s("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"),
@@ -199,24 +259,47 @@ pub fn build_config(settings: &Settings, proxies: &[Value], relay_provider: Opti
         s("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"),
         s("IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"),
         s("DOMAIN-SUFFIX,local,DIRECT"),
-        s("DOMAIN-SUFFIX,ru,DIRECT"),
-        s("DOMAIN-SUFFIX,su,DIRECT"),
     ];
+    // User "via tunnel" list has priority over AI/direct/geo rules.
+    for d in &settings.proxy_domains {
+        rules.push(s(&format!("DOMAIN-SUFFIX,{d},{main_group}")));
+    }
     for d in AI_DOMAINS {
         rules.push(s(&format!("DOMAIN-SUFFIX,{d},{ai_target}")));
     }
-    rules.push(s("MATCH,WARP-AUTO"));
+    // User "direct" list overrides tunnel/AI defaults but never local/private rules.
+    for d in &settings.direct_domains {
+        rules.push(s(&format!("DOMAIN-SUFFIX,{d},DIRECT")));
+    }
+    rules.push(s("DOMAIN-SUFFIX,ru,DIRECT"));
+    rules.push(s("DOMAIN-SUFFIX,su,DIRECT"));
+    rules.push(s(&format!("MATCH,{main_group}")));
     root.insert(s("rules"), Value::Sequence(rules));
 
     serde_yaml::to_string(&Value::Mapping(root)).map_err(|e| e.to_string())
 }
 
-/// Writes the generated profile into `data_dir/cache/mihomo-awg.yaml`.
+/// Writes the generated AWG/Hybrid profile into `data_dir/cache/mihomo-awg.yaml`.
 pub fn write_config(data_dir: &Path, settings: &Settings, proxies: &[Value], relay_provider: Option<&Path>) -> Result<PathBuf, String> {
     let yaml = build_config(settings, proxies, relay_provider)?;
     let dir = crate::paths::cache_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("mihomo-awg.yaml");
+    std::fs::write(&path, yaml).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Writes the generated MASQUE profile into `data_dir/cache/mihomo-masque.yaml`.
+pub fn write_masque_config(
+    data_dir: &Path,
+    settings: &Settings,
+    acct: &crate::profile::MasqueAccount,
+    relay_provider: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let yaml = build_masque_config(settings, acct, relay_provider)?;
+    let dir = crate::paths::cache_dir(data_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("mihomo-masque.yaml");
     std::fs::write(&path, yaml).map_err(|e| e.to_string())?;
     Ok(path)
 }
@@ -381,5 +464,63 @@ mod tests {
             assert!(out.status.success(), "mihomo -t failed (relay={}): {stdout}\n{stderr}", relay_opt.is_some());
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn config_respects_user_domain_lists() {
+        let settings = Settings {
+            proxy_domains: vec!["forced.example".into()],
+            direct_domains: vec!["home.example".into()],
+            ..Settings::default()
+        };
+        let yaml = build_config(&settings, &sample_proxies(), None).unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+        let rules: Vec<&str> = doc["rules"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let pos = |needle: &str| rules.iter().position(|r| *r == needle).unwrap_or_else(|| panic!("missing rule {needle}"));
+        let forced = pos("DOMAIN-SUFFIX,forced.example,WARP-AUTO");
+        let ai = pos("DOMAIN-SUFFIX,gemini.google.com,WARP-AUTO");
+        let direct = pos("DOMAIN-SUFFIX,home.example,DIRECT");
+        let ru = pos("DOMAIN-SUFFIX,ru,DIRECT");
+        let private = pos("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve");
+        assert!(private < forced, "private rules stay above user lists");
+        assert!(forced < ai, "user tunnel list must beat AI rules");
+        assert!(ai < direct, "AI rules must beat user direct list");
+        assert!(direct < ru, "user direct list sits before geo RU shortcuts");
+        assert_eq!(rules.last().copied(), Some("MATCH,WARP-AUTO"));
+    }
+
+    #[test]
+    fn masque_proxy_entries_have_expected_shape() {
+        let acct = crate::profile::MasqueAccount { private_key: "PK".into(), public_key: "PUB".into(), ip: "172.16.0.2".into() };
+        let proxies = build_masque_proxies(&acct, "www.apple.com");
+        assert_eq!(proxies.len(), MASQUE_ENDPOINTS.len());
+        let h3 = &proxies[0];
+        assert_eq!(h3["type"].as_str(), Some("masque"));
+        assert_eq!(h3["server"].as_str(), Some("162.159.198.2"));
+        assert_eq!(h3["port"].as_u64(), Some(443));
+        assert!(h3.get("network").is_none(), "QUIC transport must omit `network`");
+        assert_eq!(h3["sni"].as_str(), Some("www.apple.com"));
+        assert_eq!(h3["private-key"].as_str(), Some("PK"));
+        assert_eq!(h3["public-key"].as_str(), Some("PUB"));
+        assert_eq!(h3["ip"].as_str(), Some("172.16.0.2"));
+        let h2 = proxies.iter().find(|p| p["name"].as_str() == Some("MASQUE-H2-A")).unwrap();
+        assert_eq!(h2["network"].as_str(), Some("h2"));
+        assert!(proxies.iter().filter(|p| p["network"].as_str() == Some("h2")).count() == 4);
+    }
+
+    #[test]
+    fn masque_config_uses_masque_group_and_rules() {
+        let acct = crate::profile::MasqueAccount { private_key: "PK".into(), public_key: "PUB".into(), ip: "172.16.0.2".into() };
+        let yaml = build_masque_config(&Settings::default(), &acct, None).unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+        let groups = doc["proxy-groups"].as_sequence().unwrap();
+        assert!(groups.iter().any(|g| g["name"].as_str() == Some("MASQUE-AUTO")));
+        assert!(!groups.iter().any(|g| g["name"].as_str() == Some("WARP-AUTO")));
+        assert_eq!(groups[0]["timeout"].as_u64(), Some(8000));
+        let rules: Vec<&str> = doc["rules"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(rules.contains(&"DOMAIN-SUFFIX,gemini.google.com,MASQUE-AUTO"));
+        assert_eq!(rules.last().copied(), Some("MATCH,MASQUE-AUTO"));
+        let names: Vec<&str> = doc["proxies"].as_sequence().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+        assert!(names.contains(&"MASQUE-H3-A") && names.contains(&"MASQUE-H2-D"));
     }
 }

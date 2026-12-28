@@ -76,3 +76,32 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
 - **Проверка**: `cargo test -- --test-threads=1` — **26 passed**;
   `cargo clippy --all-targets` — чисто; GUI проверен скриншотом.
 - **Ревью**: [docs/REVIEW-2026-12-28.md](docs/REVIEW-2026-12-28.md).
+
+## MVP-2 (частично, 28.12.2026)
+
+- **Режим WARP MASQUE (H3 + H2)** — теперь полноценная 4-я кнопка, не заглушка:
+  - MASQUE-аккаунт импортируется из `C:\projects\WARPSCOUT\warpscout-account-new.json`
+    (секция `masque`) в `%APPDATA%\Mila\masque-account.json` (ключи в git не попадают);
+  - mihomo получает 8 `type: masque` outbound'ов: 4 × QUIC (H3, без `network`) и
+    4 × TCP (`network: h2`) на anycast-адресах Cloudflare, SNI настраивается в UI
+    (`MASQUE SNI`, по умолчанию `www.apple.com`), группа `MASQUE-AUTO` (url-test,
+    timeout 8 с);
+  - правила: RU/private → DIRECT, AI → `AI-EXIT`/`MASQUE-AUTO`, остальное → `MASQUE-AUTO`.
+  - Живой smoke (`smoke_masque_connect_canaries_disconnect`): YouTube 200 (0.5 с),
+    Discord 200 (0.48 с), GitHub 200 (0.44 с), egress `loc=RU colo=ARN warp=on`;
+    Gemini/OpenAI ✗ (мёртвые upc-релеи + RU-выход WARP).
+  - Полигон (mihomo `/group/.../delay`): H3 `162.159.198.2:443` — 1.7 с,
+    H2 `162.159.198.2:1701` — 3.6 с, H2 `162.159.199.70:443` — 3.6 с.
+- **Пользовательские списки доменов** (аналог фильтров VelaMirel): два поля в настройках —
+  «Домены через туннель» (priority над AI/geo, идут в основную группу) и «Домены
+  напрямую» (после AI, до `.ru/.su`). Ввод через пробел/запятую/перенос строки,
+  нормализация (`https://`, `*.`, регистр), дедупликация, лимит 200 на список.
+- **Настройка MASQUE SNI** в UI (валидируется, по умолчанию `www.apple.com`).
+- **Проверка**: `cargo test -- --test-threads=1` — **33 passed**;
+  `cargo clippy --all-targets` — чисто; GUI запущен (скриншот проверен).
+
+### Что дальше (MVP-2 остаток)
+
+- TUN-режим (Wintun) для per-domain/per-app маршрутизации без системного прокси.
+- Живой AI-выход (upc-релеи недоступны; альтернатива — Smart-DNS/SNI-proxy или VPN Gate).
+- Установщик/служба Windows, автозапуск, трей.

@@ -23,7 +23,7 @@ fn api(port: u16, method: &str, path: &str, body: Option<&str>) -> Result<String
 fn main() {
     let dir = std::env::temp_dir().join("mila-relay-probe");
     let _ = std::fs::remove_dir_all(&dir);
-    let s = Settings { mode: "awg".into(), dpi_strategy: "default".into(), mihomo_port: 17897, controller_port: 19099 };
+    let s = Settings { mode: "awg".into(), dpi_strategy: "default".into(), mihomo_port: 17897, controller_port: 19099, ..Settings::default() };
     s.save(&dir).unwrap();
     // SAFETY: single-threaded diagnostic binary; the vars are only read by this process.
     unsafe {

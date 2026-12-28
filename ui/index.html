@@ -101,6 +101,18 @@
           <span>Порт mihomo (mixed)</span>
           <input id="setPort" type="number" min="1024" max="65535" />
         </label>
+        <label class="field">
+          <span>MASQUE SNI</span>
+          <input id="setMasqueSni" type="text" placeholder="www.apple.com" spellcheck="false" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>Домены через туннель</span>
+          <textarea id="setProxyDomains" rows="2" spellcheck="false" autocomplete="off" placeholder="example.com, *.example.org"></textarea>
+        </label>
+        <label class="field">
+          <span>Домены напрямую (мимо туннеля)</span>
+          <textarea id="setDirectDomains" rows="2" spellcheck="false" autocomplete="off" placeholder="my-bank.ru"></textarea>
+        </label>
         <button id="btnSave" class="btn btn-primary">Сохранить</button>
         <div class="hint">Порт должен быть свободен: если Clash Verge держит 7897 — смените здесь или закройте Verge.</div>
       </div>

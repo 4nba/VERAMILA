@@ -6,7 +6,7 @@
     { id: 'dpi', label: 'DPI', hint: 'zapret + WinDivert: прямой обход без туннеля (нужен UAC)' },
     { id: 'hybrid', label: 'Гибрид', hint: 'mihomo (AI/прокси) + zapret DPI для прямого трафика (нужен UAC)' },
     { id: 'awg', label: 'WARP AWG', hint: 'mihomo + AmneziaWG 3.1: полный туннель через системный прокси' },
-    { id: 'masque', label: 'MASQUE', hint: 'MVP-2', soon: true },
+    { id: 'masque', label: 'MASQUE', hint: 'mihomo + Cloudflare WARP MASQUE (H3/H2): резерв, когда режут UDP' },
   ];
 
   const CANARY_META = [
@@ -59,6 +59,9 @@
     }
     sel.value = data.settings.dpi_strategy;
     $('#setPort').value = data.settings.mihomo_port;
+    $('#setMasqueSni').value = data.settings.masque_sni || 'www.apple.com';
+    $('#setProxyDomains').value = (data.settings.proxy_domains || []).join('\n');
+    $('#setDirectDomains').value = (data.settings.direct_domains || []).join('\n');
     if (MODES.some((m) => m.id === data.settings.mode && !m.soon)) {
       selectedMode = data.settings.mode;
     }
@@ -305,6 +308,13 @@
     }
   }
 
+  function parseDomainList(text) {
+    return String(text || '')
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
   async function onSaveClick() {
     if (!data) return;
     const settings = {
@@ -312,6 +322,9 @@
       mode: selectedMode,
       dpi_strategy: $('#setStrategy').value || data.settings.dpi_strategy,
       mihomo_port: parseInt($('#setPort').value, 10) || data.settings.mihomo_port,
+      masque_sni: ($('#setMasqueSni').value || '').trim() || data.settings.masque_sni,
+      proxy_domains: parseDomainList($('#setProxyDomains').value),
+      direct_domains: parseDomainList($('#setDirectDomains').value),
     };
     const btn = $('#btnSave');
     try {
