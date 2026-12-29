@@ -302,6 +302,7 @@
         data = await invoke('disconnect');
       } catch (e) {
         console.error('disconnect failed', e);
+        toast('Отключение: ' + e, true);
       } finally {
         busy = false;
         render();
@@ -314,6 +315,11 @@
     try {
       data = await invoke('connect', { mode: selectedMode });
       localStorage.setItem('mila.mode', selectedMode);
+      // Ports may have been re-picked on connect (e.g. 7897 was busy): refresh the form if clean.
+      if (savedSnapshot === null || JSON.stringify(settingsFormValues()) === savedSnapshot) {
+        settingsLoaded = false;
+        savedSnapshot = null;
+      }
       render();
       try {
         data = await invoke('run_canaries');
@@ -322,6 +328,7 @@
       }
     } catch (e) {
       console.error('connect failed', e);
+      toast('Не удалось подключиться: ' + e, true);
     } finally {
       busy = false;
       render();

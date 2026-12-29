@@ -198,6 +198,41 @@ impl Orchestrator {
             .ok_or_else(|| "не удалось определить путь к mila-dpi.exe".to_string())
     }
 
+    /// If the configured mihomo ports are occupied (e.g. Clash Verge uses 7897 by
+    /// default), picks the next free ports, logs a warning and persists them so the
+    /// connect button just works instead of failing with a port error.
+    fn ensure_free_ports(&mut self) {
+        let old_mixed = self.settings.mihomo_port;
+        let old_ctrl = self.settings.controller_port;
+        let mut changed = false;
+        if old_mixed == 0 || !port_free(old_mixed) {
+            let base = if old_mixed == 0 { 7897 } else { old_mixed };
+            let chosen = (1..=50u16)
+                .filter_map(|off| base.checked_add(off))
+                .find(|&p| p != old_ctrl && port_free(p));
+            if let Some(p) = chosen {
+                self.settings.mihomo_port = p;
+                changed = true;
+                self.log("WARN", &format!("порт {old_mixed} (mixed-port) занят — выбран свободный {p}"));
+            }
+        }
+        let mixed = self.settings.mihomo_port;
+        if old_ctrl == 0 || old_ctrl == mixed || !port_free(old_ctrl) {
+            let base = if old_ctrl == 0 { 9099 } else { old_ctrl };
+            let chosen = (1..=50u16)
+                .filter_map(|off| base.checked_add(off))
+                .find(|&p| p != mixed && port_free(p));
+            if let Some(p) = chosen {
+                self.settings.controller_port = p;
+                changed = true;
+                self.log("WARN", &format!("порт {old_ctrl} (controller) занят — выбран свободный {p}"));
+            }
+        }
+        if changed {
+            let _ = self.settings.save(&self.data_dir);
+        }
+    }
+
     /// True while any engine/sidecar managed by this orchestrator is running.
     fn engines_active(&self) -> bool {
         self.mihomo_child.is_some()
@@ -448,6 +483,10 @@ impl Orchestrator {
         self.active_mode = mode.clone();
         self.detail = "Запуск…".into();
         let use_tun = self.settings.tun && mode != "dpi";
+        if mode != "dpi" {
+            // Clash Verge keeps 7897 busy by default — move to a free port automatically.
+            self.ensure_free_ports();
+        }
         self.log("INFO", &format!("подключение: режим {mode}, транспорт: {}", if mode == "dpi" { "DPI" } else if use_tun { "TUN (Wintun)" } else { "системный прокси" }));
 
         let res = match mode.as_str() {
@@ -991,6 +1030,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn bind_in_range(lo: u16, hi: u16) -> (TcpListener, u16) {
+        for p in lo..hi {
+            if let Ok(l) = TcpListener::bind(("127.0.0.1", p)) {
+                let port = l.local_addr().unwrap().port();
+                return (l, port);
+            }
+        }
+        panic!("no free test port in {lo}..{hi}");
+    }
+
+    #[test]
+    fn busy_ports_fall_back_to_free_ones_and_persist() {
+        // Clash Verge keeps 7897 busy by default — Mila must move to a free port by itself.
+        let dir = std::env::temp_dir().join(format!("mila-orch-ports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (busy_mixed, busy_port) = bind_in_range(41000, 41500);
+        let (free_ctrl_guard, free_ctrl) = bind_in_range(42500, 43000);
+        drop(free_ctrl_guard); // controller port is free but must not be used as mixed
+        let mut o = Orchestrator::new(dir.clone(), paths::runtime_dir());
+        o.settings.mihomo_port = busy_port;
+        o.settings.controller_port = free_ctrl;
+        o.ensure_free_ports();
+        assert_ne!(o.settings.mihomo_port, busy_port, "busy mixed port must be replaced");
+        assert_ne!(o.settings.mihomo_port, free_ctrl, "replacement must avoid controller port");
+        assert!(port_free(o.settings.mihomo_port), "new mixed port must be free");
+        assert_eq!(o.settings.controller_port, free_ctrl, "free controller port stays unchanged");
+        assert!(
+            o.logs.iter().any(|l| l.contains("занят") && l.contains(&busy_port.to_string())),
+            "fallback must be logged: {:?}",
+            o.logs.iter().rev().take(4).collect::<Vec<_>>()
+        );
+        assert_eq!(Settings::load(&dir).mihomo_port, o.settings.mihomo_port, "new port must be persisted");
+        drop(busy_mixed);
+
+        // Busy controller port is also replaced, and never collides with the mixed port.
+        let dir2 = std::env::temp_dir().join(format!("mila-orch-ports2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let (mixed_guard, mixed_port) = bind_in_range(43000, 43500);
+        drop(mixed_guard);
+        let (busy_ctrl, busy_ctrl_port) = bind_in_range(43500, 44000);
+        let mut o2 = Orchestrator::new(dir2.clone(), paths::runtime_dir());
+        o2.settings.mihomo_port = mixed_port;
+        o2.settings.controller_port = busy_ctrl_port;
+        o2.ensure_free_ports();
+        assert_eq!(o2.settings.mihomo_port, mixed_port, "free mixed port must stay as configured");
+        assert_ne!(o2.settings.controller_port, busy_ctrl_port, "busy controller port must be replaced");
+        assert_ne!(o2.settings.controller_port, mixed_port);
+        assert!(port_free(o2.settings.controller_port));
+        drop(busy_ctrl);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
     /// Real smoke test for WARP MASQUE mode (mihomo `type: masque` outbounds, H3 + H2).
     #[test]
     fn smoke_masque_connect_canaries_disconnect() {
@@ -1166,11 +1258,16 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("mila-orch-smoke-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        // Occupy the configured mixed port (like Clash Verge does with 7897): connect() must
+        // move to the next free port by itself and run canaries through that new port.
+        let busy_port = free_port();
+        let _busy_listener = TcpListener::bind(("127.0.0.1", busy_port)).expect("occupy busy port");
+        let ctrl_port = free_port();
         let s = Settings {
             mode: "awg".into(),
             dpi_strategy: "default".into(),
-            mihomo_port: free_port(),
-            controller_port: free_port(),
+            mihomo_port: busy_port,
+            controller_port: ctrl_port,
             masque_sni: "www.apple.com".into(),
             ..Settings::default()
         };
@@ -1187,7 +1284,14 @@ mod tests {
         assert_eq!(o.status, "connected");
         assert_eq!(o.active_mode, "awg");
         assert!(o.mihomo_child.is_some());
-        assert!(o.proxy_port == Some(s.mihomo_port));
+        assert_ne!(o.settings.mihomo_port, busy_port, "busy configured port must be replaced automatically");
+        assert!(o.settings.mihomo_port > busy_port, "fallback scans upward from the busy port");
+        assert_eq!(o.settings.controller_port, ctrl_port, "free controller port stays as configured");
+        assert_ne!(o.settings.mihomo_port, ctrl_port, "fallback never collides with the controller port");
+        assert!(o.logs.iter().any(|l| l.contains("занят") && l.contains(&busy_port.to_string())), "fallback must be logged");
+        assert!(o.proxy_port == Some(o.settings.mihomo_port));
+        let active_port = o.settings.mihomo_port;
+        assert_eq!(Settings::load(&dir).mihomo_port, active_port, "fallback port must be persisted");
 
         o.run_canaries().expect("canaries");
         let snap = o.snapshot();
