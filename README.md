@@ -292,15 +292,23 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
 - Проверено: оба комплекта (1.10.4 в `runtime\`, 2.0.0 в temp-runtime) разобраны
   полностью, `dpi::tests::*` (включая `autopick_rank_orders_presets_naturally`)
   зелёные.
-- **Автовыбор свободного порта (29.12.2026)**: если `mixed-port` (по умолчанию 7897)
-  или `controller` занят другим приложением (например, запущенным Clash Verge —
-  его `verge-mihomo` как раз слушает 7897), Mila при нажатии ВКЛ сама берёт
-  следующий свободный порт, пишет `WARN` в журнал и сохраняет его в
-  `settings.json`; порт в поле настроек обновляется. Ручная смена порта больше
-  не требуется. Проверено: `busy_ports_fall_back_to_free_ones_and_persist` и
-  живой `smoke_awg` с занятым настроенным портом (fallback на следующий,
-  канарейки зелёные).
-- **Проверка**: `cargo test -- --test-threads=1` — **55 passed, 0 failed**
+- **Порты по умолчанию — 17897 (mixed) и 19099 (controller)** (29.12.2026):
+  старые дефолты 7897/9099 совпадали с Clash Verge. При запуске сохранённые
+  пары 7897/9099 и 7898/9099 (авто-fallback прошлой сборки) автоматически
+  мигрируют на 17897/19099; пользовательские пары (например, 7897/9100) не
+  трогаются.
+- **Автовыбор свободного порта**: если `mixed-port` или `controller` занят
+  другим приложением, Mila при нажатии ВКЛ сама берёт следующий свободный
+  порт, пишет `WARN` в журнал и сохраняет его в `settings.json`; порт в поле
+  настроек обновляется. Ошибка подключения дублируется toast-сообщением.
+  Проверено: `busy_ports_fall_back_to_free_ones_and_persist`,
+  `legacy_default_ports_migrate_to_new_defaults` и живой `smoke_awg` с занятым
+  настроенным портом (fallback на следующий, канарейки зелёные).
+- **Живой TUN 21:33** (сборка с авто-портом и фиксом гонки старта): UAC-клик →
+  `mihomo TUN готов (Wintun): mixed :7898` → **автоматические канарейки 5/5
+  зелёные** (Gemini 302, OpenAI 401, YouTube/Discord/GitHub 200, egress
+  RU/ARN warp=on) без ручного «Проверить снова».
+- **Проверка**: `cargo test -- --test-threads=1` — **56 passed, 0 failed**
   (новые: `tun_config_enables_tun_and_avoids_dns_loop`,
   `tun_configs_pass_mihomo_dash_t` — `mihomo -t` с TUN, `tun::tests::*`,
   `settings::*`), clippy чисто; не-elevated прогон `mila-dpi.exe --tun-job`:

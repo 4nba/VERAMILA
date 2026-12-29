@@ -39,14 +39,18 @@ pub struct Settings {
 }
 
 pub const DEFAULT_MASQUE_SNI: &str = "www.apple.com";
+/// Mila's own default ports. Chosen away from the popular 7897/9097/9099 ranges so a
+/// running Clash Verge (mixed-port 7897 by default) does not collide on first launch.
+pub const DEFAULT_MIHOMO_PORT: u16 = 17897;
+pub const DEFAULT_CONTROLLER_PORT: u16 = 19099;
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             mode: "awg".to_string(),
             dpi_strategy: "default".to_string(),
-            mihomo_port: 7897,
-            controller_port: 9099,
+            mihomo_port: DEFAULT_MIHOMO_PORT,
+            controller_port: DEFAULT_CONTROLLER_PORT,
             masque_sni: DEFAULT_MASQUE_SNI.to_string(),
             proxy_domains: Vec::new(),
             direct_domains: Vec::new(),
@@ -138,11 +142,23 @@ pub fn sanitize_domains(input: &[String]) -> Vec<String> {
 impl Settings {
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("settings.json");
-        std::fs::read_to_string(path)
+        let Some(parsed) = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
-            .map(Self::sanitize)
-            .unwrap_or_default()
+        else {
+            return Self::default();
+        };
+        // One-time migration from the old defaults (7897/9099, collided with Clash Verge)
+        // and from the auto-fallback pair (7898/9099) saved by the previous build. Custom
+        // port pairs chosen by the user are kept as-is.
+        let legacy_defaults = parsed.controller_port == 9099 && matches!(parsed.mihomo_port, 7897 | 7898);
+        let mut s = parsed.sanitize();
+        if legacy_defaults {
+            s.mihomo_port = DEFAULT_MIHOMO_PORT;
+            s.controller_port = DEFAULT_CONTROLLER_PORT;
+            let _ = s.save(data_dir);
+        }
+        s
     }
 
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
@@ -159,11 +175,18 @@ impl Settings {
         if self.dpi_strategy.trim().is_empty() || self.dpi_strategy.contains(['/', '\\', '.']) {
             self.dpi_strategy = "default".to_string();
         }
-        if self.mihomo_port == 0 || self.mihomo_port == self.controller_port {
-            self.mihomo_port = 7897;
+        if self.mihomo_port == 0 {
+            self.mihomo_port = DEFAULT_MIHOMO_PORT;
         }
         if self.controller_port == 0 {
-            self.controller_port = 9099;
+            self.controller_port = DEFAULT_CONTROLLER_PORT;
+        }
+        if self.mihomo_port == self.controller_port {
+            self.controller_port = if self.mihomo_port == DEFAULT_CONTROLLER_PORT {
+                DEFAULT_CONTROLLER_PORT + 1
+            } else {
+                DEFAULT_CONTROLLER_PORT
+            };
         }
         let sni = self.masque_sni.trim().to_ascii_lowercase();
         if sni.is_empty()
@@ -225,8 +248,10 @@ mod tests {
     #[test]
     fn defaults_and_sanitize() {
         let d = Settings::default();
-        assert_eq!(d.mihomo_port, 7897);
-        assert_eq!(d.controller_port, 9099);
+        assert_eq!(d.mihomo_port, DEFAULT_MIHOMO_PORT);
+        assert_eq!(d.controller_port, DEFAULT_CONTROLLER_PORT);
+        assert_eq!(d.mihomo_port, 17897);
+        assert_eq!(d.controller_port, 19099);
         assert_eq!(d.masque_sni, "www.apple.com");
         assert!(d.proxy_domains.is_empty() && d.direct_domains.is_empty());
         let bad = Settings {
@@ -245,7 +270,12 @@ mod tests {
         let fixed = bad.sanitize();
         assert_eq!(fixed.mode, "awg");
         assert_eq!(fixed.dpi_strategy, "default");
-        assert_eq!(fixed.mihomo_port, 7897);
+        assert_eq!(fixed.mihomo_port, DEFAULT_MIHOMO_PORT);
+        assert_eq!(fixed.controller_port, 9099, "non-zero custom controller port is kept");
+        let eq = Settings { mihomo_port: DEFAULT_MIHOMO_PORT, controller_port: DEFAULT_MIHOMO_PORT, ..Settings::default() }.sanitize();
+        assert_ne!(eq.mihomo_port, eq.controller_port, "equal ports must be separated");
+        assert_eq!(eq.mihomo_port, DEFAULT_MIHOMO_PORT);
+        assert_eq!(eq.controller_port, DEFAULT_CONTROLLER_PORT);
         assert_eq!(fixed.masque_sni, "www.apple.com");
         assert_eq!(fixed.proxy_domains, vec!["foo.com"]);
         assert_eq!(fixed.direct_domains, vec!["bar.org"]);
@@ -264,8 +294,8 @@ mod tests {
         let s = Settings {
             mode: "hybrid".into(),
             dpi_strategy: "alt6".into(),
-            mihomo_port: 7898,
-            controller_port: 9100,
+            mihomo_port: 17898,
+            controller_port: 19100,
             masque_sni: "www.apple.com".into(),
             proxy_domains: vec!["example.com".into()],
             direct_domains: vec!["direct.example".into()],
@@ -276,6 +306,38 @@ mod tests {
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_default_ports_migrate_to_new_defaults() {
+        let dir = std::env::temp_dir().join(format!("mila-settings-migrate-{}", std::process::id()));
+        // Old defaults (7897/9099) and the auto-fallback pair saved by the previous build (7898/9099).
+        for (mixed, ctrl) in [(7897u16, 9099u16), (7898, 9099)] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let body = serde_json::json!({ "mihomo_port": mixed, "controller_port": ctrl, "mode": "awg" }).to_string();
+            std::fs::write(dir.join("settings.json"), body).unwrap();
+            let s = Settings::load(&dir);
+            assert_eq!(s.mihomo_port, DEFAULT_MIHOMO_PORT, "legacy {mixed}/{ctrl} must migrate");
+            assert_eq!(s.controller_port, DEFAULT_CONTROLLER_PORT);
+            let on_disk: Settings = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+            assert_eq!(on_disk.mihomo_port, DEFAULT_MIHOMO_PORT, "migration must be persisted");
+            assert_eq!(on_disk.controller_port, DEFAULT_CONTROLLER_PORT);
+        }
+        // A custom pair (even with mixed 7897, but a non-default controller) stays untouched.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = serde_json::json!({ "mihomo_port": 7897, "controller_port": 9100 }).to_string();
+        std::fs::write(dir.join("settings.json"), body).unwrap();
+        let custom = Settings::load(&dir);
+        assert_eq!(custom.mihomo_port, 7897);
+        assert_eq!(custom.controller_port, 9100);
+        // Fresh data dir → new defaults.
+        let _ = std::fs::remove_dir_all(&dir);
+        let fresh = Settings::load(&dir);
+        assert_eq!(fresh.mihomo_port, DEFAULT_MIHOMO_PORT);
+        assert_eq!(fresh.controller_port, DEFAULT_CONTROLLER_PORT);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

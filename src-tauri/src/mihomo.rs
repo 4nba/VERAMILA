@@ -517,8 +517,9 @@ mod tests {
         assert!(rules.contains(&"DOMAIN-SUFFIX,openai.com,WARP-AUTO"));
         assert_eq!(rules.last().copied(), Some("MATCH,WARP-AUTO"));
         assert!(doc.get("proxy-providers").is_none());
-        assert_eq!(doc["mixed-port"].as_u64(), Some(7897));
-        assert_eq!(doc["external-controller"].as_str(), Some("127.0.0.1:9099"));
+        assert_eq!(doc["mixed-port"].as_u64(), Some(crate::settings::DEFAULT_MIHOMO_PORT as u64));
+        let expected_ctrl = format!("127.0.0.1:{}", crate::settings::DEFAULT_CONTROLLER_PORT);
+        assert_eq!(doc["external-controller"].as_str(), Some(expected_ctrl.as_str()));
     }
 
     #[test]

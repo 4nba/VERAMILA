@@ -206,7 +206,7 @@ impl Orchestrator {
         let old_ctrl = self.settings.controller_port;
         let mut changed = false;
         if old_mixed == 0 || !port_free(old_mixed) {
-            let base = if old_mixed == 0 { 7897 } else { old_mixed };
+            let base = if old_mixed == 0 { crate::settings::DEFAULT_MIHOMO_PORT } else { old_mixed };
             let chosen = (1..=50u16)
                 .filter_map(|off| base.checked_add(off))
                 .find(|&p| p != old_ctrl && port_free(p));
@@ -218,7 +218,7 @@ impl Orchestrator {
         }
         let mixed = self.settings.mihomo_port;
         if old_ctrl == 0 || old_ctrl == mixed || !port_free(old_ctrl) {
-            let base = if old_ctrl == 0 { 9099 } else { old_ctrl };
+            let base = if old_ctrl == 0 { crate::settings::DEFAULT_CONTROLLER_PORT } else { old_ctrl };
             let chosen = (1..=50u16)
                 .filter_map(|off| base.checked_add(off))
                 .find(|&p| p != mixed && port_free(p));

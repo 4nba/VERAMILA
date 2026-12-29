@@ -7,7 +7,7 @@
 
 ### Сборка и тесты
 - `cargo clippy --all-targets` — без предупреждений (CI: `-D warnings`).
-- `cargo test -- --test-threads=1` — **55 passed, 0 failed** (последний полный
+- `cargo test -- --test-threads=1` — **56 passed, 0 failed** (последний полный
   прогон 29.12.2026, включая живые smoke-тесты AWG с занятым портом (fallback),
   MASQUE / AI SNI-exit / Telegram WS / one-click обновления движков).
 - `node --check ui/app.js` — ок; все 35 id из JS присутствуют в HTML.
@@ -23,7 +23,7 @@
 | **zapret2 / winws2 2.0.0** | поддержка готова, живой DPI ждёт UAC-клика | 24/24 стратегии разобраны в temp-runtime (57–84 args), хелпер выбирает `winws.exe`/`winws2.exe`; переключение `fetch-runtime.ps1 -ZapretVersion 2.0.0` |
 | **WARP AWG** (mihomo 1.19.36, AmneziaWG 3.1) | работает | живой smoke: YouTube 200, Discord 200, GitHub 200, Gemini 302, OpenAI 401; egress RU/ARN, warp=on |
 | **WARP MASQUE** (8 эндпоинтов H3/H2, SNI) | работает | живой smoke: YouTube/Discord/GitHub 200, Gemini 302, OpenAI 401 |
-| **Системный TUN (Wintun 0.14.1)** | работает (живой тест 29.12) | адаптер `Meta`, маршрут `0.0.0.0/0 → 198.18.0.2`; curl напрямую через TUN: YouTube 200, GitHub 200, Gemini 302, OpenAI 401; egress `RU/ARN warp=on`; трафик процессов в логе `WARP-AUTO[WARP-AWG-*]`, `vk.ru → DIRECT` |
+| **Системный TUN (Wintun 0.14.1)** | работает (живые тесты 29.12, включая 21:33 на сборке с авто-портом и фиксом гонки) | адаптер `Meta`, маршрут `0.0.0.0/0 → 198.18.0.2`; UAC-клик → `mihomo TUN готов (Wintun): mixed :7898` → **автоматические канарейки 5/5 зелёные** (Gemini 302, OpenAI 401, YouTube/Discord/GitHub 200, egress RU/ARN warp=on); curl напрямую через TUN — те же коды; трафик процессов в логе `WARP-AUTO[WARP-AWG-*]`, `vk.ru → DIRECT` |
 | **AI-выход SNI-proxy** | работает | webshift `31.31.207.68` DoT-discovery + обязательный WebPKI TLS-probe, fallback bezmezhau; `hosts: '+.domain'` + `DIRECT`; кэш `ai-exit.json` 30 мин; Gemini 302, OpenAI 401 при egress RU |
 | **Telegram-прокси** (tg-ws-proxy-rs 2.9.1) | работает | запуск/остановка, `tg://proxy` ссылка с кнопкой «Копировать» |
 | **Per-app / per-domain** | работает | `PROCESS-NAME,<exe>,<group|DIRECT>`, `DOMAIN-SUFFIX`, `find-process-mode: strict`, санитайзеры (100 процессов / 200 доменов) |
@@ -72,13 +72,15 @@
    порт, логирует WARN, сохраняет в `settings.json`, UI обновляет поле порта;
    ошибка подключения теперь дублируется toast-сообщением. Проверено unit-тестом
    и живым smoke_awg с принудительно занятым портом (канарейки 5/5 зелёные).
+9. **Дефолтные порты перенесены с 7897/9099 на 17897/19099** (29.12.2026):
+   старый дефолт совпадал с Clash Verge. При запуске старые сохранённые пары
+   7897/9099 и авто-пара 7898/9099 мигрируют на 17897/19099 и сохраняются;
+   пользовательские пары (например, 7897/9100) не трогаются. Авто-fallback при
+   занятости порта остаётся. Покрыто тестом
+   `legacy_default_ports_migrate_to_new_defaults`.
 
 ## 2. Известные ограничения (не блокируют релиз)
 
-- **Повторный UAC-клик на финальной сборке**: после исправления гонки старта
-  TUN живой тест с автоматическими канарейками сразу после подключения ещё не
-  выполнялся пользователем (нужен один клик UAC; ранее канарейки были зелёными
-  вручную/через curl).
 - **Живой DPI на winws2 2.0.0** не проверялся (нужен UAC-клик; парсер и
   хелпер готовы, `winws2.exe` имеет манифест requireAdministrator).
 - **Self-update приложения** не реализован (движки обновляются; для
