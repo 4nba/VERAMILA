@@ -13,7 +13,7 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,29 @@ pub const BEZMEZHAU_SNI: &str = "dns.bezmezhau.com";
 
 /// Resolution cache lifetime (seconds).
 pub const CACHE_TTL_SECS: u64 = 1800;
+/// Cache schema: v2 = per-domain validated SNI-proxy IPs (no single-IP broadcast).
+/// Older caches (v0) are refreshed once on first start after the upgrade.
+pub const CACHE_VERSION: u32 = 2;
+
+/// Fallback SNI-proxy pool. Each IP is validated with a real WebPKI TLS handshake for the
+/// exact domain before use, so dead/rotated entries are simply skipped. IPs and labels are
+/// taken from the 2026-12..2027-01 Antigravity guides (lobzik645/LunaPatcher network.rs,
+/// vezlin1/antigravity-bypass-russia, magicdns/pereval/bezmezhau) — see
+/// docs/RESEARCH_ANTIGRAVITY.md. Order matters: providers covering the widest Google AI
+/// set go first.
+pub const FALLBACK_SNI_IPS: &[(&str, &str)] = &[
+    ("144.31.159.185", "pereval"),      // DE: fast (~170 ms TLS), covers most AI/Antigravity hosts
+    ("31.58.216.201", "bezmezhau"),     // NL
+    ("143.20.64.55", "bezmezhau-dns"),  // NL
+    ("109.120.187.249", "magicdns"),    // FI: www.googleapis.com + oauth2 + jetski/play
+    ("179.254.186.80", "dagami"),       // US: www.googleapis.com + oauth2
+    ("91.218.247.249", "luma"),         // US: www.googleapis.com + oauth2
+];
+/// Number of parallel workers used to validate AI domains against the SNI-proxy pool.
+const RESOLVE_WORKERS: usize = 16;
+/// Per-candidate TLS timeout: cert mismatches return in ~100 ms; slow/blackholed pool
+/// entries must not stall the whole connect.
+const CANDIDATE_TIMEOUT: Duration = Duration::from_millis(1000);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AiEntry {
@@ -35,6 +58,8 @@ pub struct AiEntry {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AiExitCache {
+    #[serde(default)]
+    pub version: u32,
     pub checked_at: u64,
     pub entries: Vec<AiEntry>,
     #[serde(default)]
@@ -198,7 +223,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
     }
 }
 
-fn client_config(verify: bool) -> Result<Arc<rustls::ClientConfig>, String> {
+fn build_client_config(verify: bool) -> Result<Arc<rustls::ClientConfig>, String> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
@@ -215,6 +240,18 @@ fn client_config(verify: bool) -> Result<Arc<rustls::ClientConfig>, String> {
             .with_no_client_auth()
     };
     Ok(Arc::new(cfg))
+}
+
+/// Cached TLS configs: building the root store per handshake is expensive when we validate
+/// ~100 domains × several proxy candidates.
+fn client_config(verify: bool) -> Result<Arc<rustls::ClientConfig>, String> {
+    static VERIFIED: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    static DISCOVERY: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    if verify {
+        VERIFIED.get_or_init(|| build_client_config(true)).clone()
+    } else {
+        DISCOVERY.get_or_init(|| build_client_config(false)).clone()
+    }
 }
 
 fn tcp_connect(ip: Ipv4Addr, port: u16, timeout: Duration) -> Result<TcpStream, String> {
@@ -272,52 +309,106 @@ pub fn tls_probe(ip: Ipv4Addr, domain: &str, timeout: Duration) -> bool {
     true
 }
 
-/// Performs the network resolution/validation. Returns entries (possibly empty) and a note.
-pub fn resolve_ai_exit() -> AiExitCache {
-    let mut entries: Vec<AiEntry> = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
+/// Domain suffix -> host used for the TLS validation handshake. Apexes of a few OpenAI
+/// suffixes do not serve a usable TLS endpoint through SNI proxies, so their real
+/// service hostnames are probed instead (`+.suffix` still covers all subdomains).
+fn probe_host(domain: &str) -> &str {
+    match domain {
+        "openai.com" => "api.openai.com",
+        "oaistatic.com" => "cdn.oaistatic.com",
+        "oaiusercontent.com" => "files.oaiusercontent.com",
+        _ => domain,
+    }
+}
 
-    // 1) webshift: a single SNI-proxy IP serves every AI domain.
-    let mut webshift_ok = false;
+/// Finds and validates a proxy IP for one AI domain suffix: webshift candidate IPs first,
+/// then the verified fallback pool. Every candidate must pass a real WebPKI TLS handshake
+/// (SNI = `probe_host(domain)`); domains without any valid proxy are left on the normal
+/// route (their AI domain rule still sends them through WARP-AUTO).
+fn resolve_domain(domain: &str, candidates: &[(Ipv4Addr, &'static str)]) -> Option<AiEntry> {
+    let host = probe_host(domain);
+    for (ip, source) in candidates {
+        if tls_probe(*ip, host, CANDIDATE_TIMEOUT) {
+            return Some(AiEntry { domain: domain.to_string(), ip: ip.to_string(), source: (*source).to_string() });
+        }
+    }
+    None
+}
+
+/// Performs the network resolution/validation. Returns entries (possibly empty) and a note.
+///
+/// Unlike the old single-IP broadcast, every AI domain is validated separately: the
+/// webshift SNI proxy only serves a subset of Google AI hostnames, while Antigravity/OAuth
+/// domains (aicode, antigravity-pa, www.googleapis.com, oauth2.googleapis.com, …) need
+/// other foreign SNI proxies (magicdns/pereval/bezmezhau/…); a single shared IP would
+/// break those hosts with a certificate mismatch.
+pub fn resolve_ai_exit() -> AiExitCache {
+    let mut notes: Vec<String> = Vec::new();
+    let mut candidates: Vec<(Ipv4Addr, &'static str)> = Vec::new();
+
+    // 1) webshift discovery (expired DoT cert tolerated for discovery; each IP is then
+    //    validated with WebPKI TLS by resolve_domain).
     match dot_query(WEBSHIFT_IP, WEBSHIFT_SNI, false, "gemini.google.com", Duration::from_secs(6)) {
         Ok(ips) => {
+            let mut any = false;
             for ip in ips.into_iter().filter(|ip| is_usable_proxy_ip(*ip)) {
-                if tls_probe(ip, "gemini.google.com", Duration::from_secs(6))
-                    && tls_probe(ip, "api.openai.com", Duration::from_secs(6))
-                {
-                    for d in crate::mihomo::AI_DOMAINS {
-                        entries.push(AiEntry { domain: (*d).to_string(), ip: ip.to_string(), source: "webshift".into() });
-                    }
-                    webshift_ok = true;
-                    break;
+                if candidates.iter().any(|(c, _)| *c == ip) {
+                    continue;
                 }
+                candidates.push((ip, "webshift"));
+                any = true;
             }
-            if !webshift_ok {
-                notes.push("webshift: IP не прошёл TLS-проверку".into());
+            if !any {
+                notes.push("webshift: нет пригодных IP".into());
             }
         }
         Err(e) => notes.push(format!("webshift: {e}")),
     }
 
-    // 2) Fallback: bezmezhau resolves per-domain and passes valid certificates.
-    if !webshift_ok {
-        let started = Instant::now();
-        for d in crate::mihomo::AI_DOMAINS {
-            if started.elapsed() > Duration::from_secs(35) {
-                notes.push("bezmezhau: лимит времени".into());
-                break;
-            }
-            let Ok(ips) = dot_query(BEZMEZHAU_IP, BEZMEZHAU_SNI, true, d, Duration::from_secs(4)) else { continue };
-            for ip in ips.into_iter().filter(|ip| is_usable_proxy_ip(*ip)) {
-                if tls_probe(ip, d, Duration::from_secs(4)) {
-                    entries.push(AiEntry { domain: (*d).to_string(), ip: ip.to_string(), source: "bezmezhau".into() });
-                    break;
-                }
-            }
+    // 2) Verified fallback SNI-proxy pool (order = widest coverage first).
+    for (ip_str, source) in FALLBACK_SNI_IPS {
+        if let Ok(ip) = ip_str.parse::<Ipv4Addr>()
+            && is_usable_proxy_ip(ip)
+            && !candidates.iter().any(|(c, _)| *c == ip)
+        {
+            candidates.push((ip, source));
         }
     }
 
-    AiExitCache { checked_at: now_secs(), entries, note: notes.join("; ") }
+    // 3) Validate every AI domain in parallel workers.
+    let workers = RESOLVE_WORKERS.min(crate::mihomo::AI_DOMAINS.len()).max(1);
+    let mut slots: Vec<Option<AiEntry>> = vec![None; crate::mihomo::AI_DOMAINS.len()];
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for w in 0..workers {
+            let cand = &candidates;
+            handles.push(scope.spawn(move || {
+                let mut local: Vec<(usize, AiEntry)> = Vec::new();
+                for (idx, domain) in crate::mihomo::AI_DOMAINS.iter().enumerate() {
+                    if idx % workers != w {
+                        continue;
+                    }
+                    if let Some(entry) = resolve_domain(domain, cand) {
+                        local.push((idx, entry));
+                    }
+                }
+                local
+            }));
+        }
+        for h in handles {
+            if let Ok(local) = h.join() {
+                for (idx, entry) in local {
+                    slots[idx] = Some(entry);
+                }
+            }
+        }
+    });
+    let entries: Vec<AiEntry> = slots.into_iter().flatten().collect();
+    let missing = crate::mihomo::AI_DOMAINS.len() - entries.len();
+    if missing > 0 {
+        notes.push(format!("без SNI-proxy: {missing} доменов (обычный маршрут)"));
+    }
+    AiExitCache { version: CACHE_VERSION, checked_at: now_secs(), entries, note: notes.join("; ") }
 }
 
 /// Returns cached AI SNI-proxy entries when fresh; otherwise resolves them (and refreshes
@@ -327,6 +418,7 @@ pub fn ensure_ai_exit(data_dir: &Path, force: bool) -> AiExitCache {
     let cached: Option<AiExitCache> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
     if !force
         && let Some(c) = &cached
+        && c.version >= CACHE_VERSION
         && !c.entries.is_empty()
         && now_secs().saturating_sub(c.checked_at) < CACHE_TTL_SECS
     {
@@ -389,30 +481,88 @@ mod tests {
         assert!(!is_usable_proxy_ip(Ipv4Addr::new(10, 1, 2, 3)));
         assert!(!is_usable_proxy_ip(Ipv4Addr::new(100, 64, 0, 1)));
         assert!(!is_usable_proxy_ip(Ipv4Addr::new(224, 0, 0, 1)));
+        // Every fallback pool IP must pass the usable-proxy filter.
+        for (ip, source) in FALLBACK_SNI_IPS {
+            let ip: Ipv4Addr = ip.parse().expect("fallback ip");
+            assert!(is_usable_proxy_ip(ip), "fallback {source} {ip} filtered out");
+        }
+    }
+
+    #[test]
+    fn probe_host_maps_openai_apexes() {
+        assert_eq!(probe_host("openai.com"), "api.openai.com");
+        assert_eq!(probe_host("oaistatic.com"), "cdn.oaistatic.com");
+        assert_eq!(probe_host("oaiusercontent.com"), "files.oaiusercontent.com");
+        assert_eq!(probe_host("daily-cloudcode-pa.googleapis.com"), "daily-cloudcode-pa.googleapis.com");
+        for d in ["openai.com", "daily-cloudcode-pa.googleapis.com", "antigravity-pa.googleapis.com", "www.googleapis.com", "oauth2.googleapis.com"] {
+            assert!(crate::mihomo::AI_DOMAINS.contains(&d), "{d} missing from AI_DOMAINS");
+        }
+        assert!(
+            !crate::mihomo::AI_DOMAINS.contains(&"accounts.google.com"),
+            "login page must not go through shared SNI-proxy IPs"
+        );
     }
 
     #[test]
     fn live_resolve_returns_gemini_and_openai_entries() {
+        let started = Instant::now();
         let cache = resolve_ai_exit();
-        println!("entries={} note={:?}", cache.entries.len(), cache.note);
-        for e in cache.entries.iter().filter(|e| e.domain == "gemini.google.com" || e.domain == "api.openai.com") {
-            println!("  {} -> {} ({})", e.domain, e.ip, e.source);
+        println!(
+            "entries={} in {}ms note={:?}",
+            cache.entries.len(),
+            started.elapsed().as_millis(),
+            cache.note
+        );
+        let mut by_source: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for e in &cache.entries {
+            *by_source.entry(e.source.as_str()).or_default() += 1;
         }
-        let gem = cache.entries.iter().find(|e| e.domain == "gemini.google.com");
-        // AI_DOMAINS stores suffixes: "openai.com" covers api.openai.com via `+.openai.com` hosts.
-        let oai = cache.entries.iter().find(|e| e.domain == "openai.com");
-        assert!(gem.is_some(), "gemini.google.com entry missing (note={:?})", cache.note);
-        assert!(oai.is_some(), "openai.com entry missing (note={:?})", cache.note);
+        println!("sources: {by_source:?}");
         for e in &cache.entries {
             let ip: Ipv4Addr = e.ip.parse().expect("ip");
             assert!(is_usable_proxy_ip(ip), "bad proxy ip {ip}");
+            if e.source != "webshift" && e.source != "magicdns" {
+                println!("  extra: {} -> {} ({})", e.domain, e.ip, e.source);
+            }
         }
-        // Entries were validated by a real TLS handshake; double-check the canaries
-        // (suffix entry openai.com must serve api.openai.com through the SNI-proxy).
-        let gem_ip: Ipv4Addr = gem.unwrap().ip.parse().unwrap();
-        let oai_ip: Ipv4Addr = oai.unwrap().ip.parse().unwrap();
-        assert!(tls_probe(gem_ip, "gemini.google.com", Duration::from_secs(6)));
-        assert!(tls_probe(oai_ip, "api.openai.com", Duration::from_secs(6)));
+        let missing: Vec<&str> = crate::mihomo::AI_DOMAINS
+            .iter()
+            .filter(|d| !cache.entries.iter().any(|e| e.domain == **d))
+            .copied()
+            .collect();
+        println!("missing: {missing:?}");
+        assert_eq!(cache.version, CACHE_VERSION);
+        // Per-domain validation: required domains include Antigravity/OAuth endpoints whose
+        // certs the webshift single-IP proxy does NOT serve.
+        let required = [
+            ("gemini.google.com", "gemini.google.com"),
+            ("openai.com", "api.openai.com"),
+            ("daily-cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com"),
+            ("cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"),
+            ("antigravity.googleapis.com", "antigravity.googleapis.com"),
+            ("antigravity-pa.googleapis.com", "antigravity-pa.googleapis.com"),
+            ("aicode.googleapis.com", "aicode.googleapis.com"),
+            ("antigravity.google", "antigravity.google"),
+            ("www.googleapis.com", "www.googleapis.com"),
+            ("oauth2.googleapis.com", "oauth2.googleapis.com"),
+        ];
+        for (domain, host) in required {
+            let e = cache
+                .entries
+                .iter()
+                .find(|e| e.domain == domain)
+                .unwrap_or_else(|| panic!("{domain} entry missing (note={:?})", cache.note));
+            let ip: Ipv4Addr = e.ip.parse().unwrap();
+            assert!(
+                tls_probe(ip, host, Duration::from_secs(4)),
+                "{domain} -> {ip} ({}) must pass TLS probe for {host}",
+                e.source
+            );
+            println!("  {domain:38} -> {ip:15} ({})", e.source);
+        }
+        // A single IP cannot serve every domain: expect multiple distinct SNI-proxy IPs.
+        let distinct: std::collections::BTreeSet<&str> = cache.entries.iter().map(|e| e.ip.as_str()).collect();
+        assert!(distinct.len() >= 3, "expected per-domain IPs, got {distinct:?}");
     }
 
     #[test]
@@ -421,15 +571,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cached = AiExitCache {
+            version: CACHE_VERSION,
             checked_at: now_secs(),
             entries: vec![AiEntry { domain: "gemini.google.com".into(), ip: "31.31.207.68".into(), source: "cached".into() }],
             note: String::new(),
         };
         std::fs::write(cache_path(&dir), serde_json::to_string(&cached).unwrap()).unwrap();
-        // Fresh cache is returned without network access.
+        // Fresh cache with the current schema is returned without network access.
         let got = ensure_ai_exit(&dir, false);
         assert_eq!(got, cached);
-        // Stale cache + forced refresh failure would fall back to stale entries (tested via unit structure only).
+        // Old-schema cache (version 0, single-IP broadcast) is not reused as fresh.
+        let mut old = cached.clone();
+        old.version = 0;
+        old.entries[0].domain = "openai.com".into();
+        std::fs::write(cache_path(&dir), serde_json::to_string(&old).unwrap()).unwrap();
+        // ensure_ai_exit will re-resolve (live); just check the fresh result has the new schema.
+        let refreshed = ensure_ai_exit(&dir, false);
+        assert_eq!(refreshed.version, CACHE_VERSION);
+        assert!(refreshed.entries.len() > 1, "re-resolve must produce per-domain entries");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

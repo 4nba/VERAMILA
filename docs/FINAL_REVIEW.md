@@ -7,10 +7,10 @@
 
 ### Сборка и тесты
 - `cargo clippy --all-targets` — без предупреждений (CI: `-D warnings`).
-- `cargo test -- --test-threads=1` — **58 passed, 0 failed** (последний полный
+- `cargo test -- --test-threads=1` — **59 passed, 0 failed** (последний полный
   прогон 01.01.2027, включая живые smoke-тесты AWG с занятым портом (fallback),
-  MASQUE / AI SNI-exit / Telegram WS / one-click обновления движков и новые
-  проверки тела/16-КБ обрезки).
+  MASQUE / AI SNI-exit / Telegram WS / one-click обновления движков, проверки
+  тела/16-КБ обрезки и пер-доменный резолв Antigravity SNI-прокси).
 - `node --check ui/app.js` — ок; все 35 id из JS присутствуют в HTML.
 - Release-сборка: `mila.exe` ~12.4 МБ, `mila-dpi.exe` ~2.6 МБ; портативный
   `dist/Mila-0.1.0-win64.zip` — 58.2 МБ (в git не входит, собирается
@@ -86,6 +86,20 @@
    пользовательские пары (например, 7897/9100) не трогаются. Авто-fallback при
    занятости порта остаётся. Покрыто тестом
    `legacy_default_ports_migrate_to_new_defaults`.
+11. **Antigravity и пер-доменный SNI-прокси (01.01.2027)**: по свежим гайдам
+   (`RixyPow/netzapret`, `vezlin1/antigravity-bypass-russia`,
+   `lobzik645/LunaPatcher`, `itdoginfo/allow-domains` и др.) `AI_DOMAINS`
+   расширены с 45 до 106 доменов (Antigravity API + OAuth + Gemini-экосистема).
+   Найдено и исправлено: единый IP webshift `31.31.207.68` не обслуживает
+   `antigravity.googleapis.com`, `antigravity-pa`, `aicode`, `www.googleapis.com`,
+   `oauth2.googleapis.com`, `jnn-pa`, `geller-pa` и др. — теперь каждый домен
+   валидируется отдельным TLS-хендшейком по пулу из 6 SNI-прокси (104/106
+   получили IP: webshift 39, pereval 48, bezmezhau 6, magicdns 11), кэш v2.
+   `accounts.google.com` намеренно вне SNI-исключения (капча). Разбор —
+   `docs/RESEARCH_ANTIGRAVITY.md`.
+12. **make-dist.ps1**: staging + синхронизация поверх заблокированных файлов
+   (running Mila/tg-ws-proxy, загруженный `WinDivert64.sys`) + проверка полноты
+   dist; предотвращена порча `dist` при сборке на работающей Mila.
 
 ## 2. Известные ограничения (не блокируют релиз)
 

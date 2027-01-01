@@ -315,7 +315,7 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
   `mihomo TUN готов (Wintun): mixed :7898` → **автоматические канарейки 5/5
   зелёные** (Gemini 302, OpenAI 401, YouTube/Discord/GitHub 200, egress
   RU/ARN warp=on) без ручного «Проверить снова».
-- **Проверка**: `cargo test -- --test-threads=1` — **58 passed, 0 failed**
+- **Проверка**: `cargo test -- --test-threads=1` — **59 passed, 0 failed**
   (новые: `tun_config_enables_tun_and_avoids_dns_loop`,
   `tun_configs_pass_mihomo_dash_t` — `mihomo -t` с TUN, `tun::tests::*`,
   `settings::*`), clippy чисто; не-elevated прогон `mila-dpi.exe --tun-job`:
@@ -364,6 +364,43 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
   (в окне 760 — без скролла); `node --check ui/app.js` ок; все 35 id из
   `app.js` есть в `index.html`. Реальный скриншот окна WebView2:
   `docs/screenshots/ui-live-1040.png`.
+
+## Antigravity (Google): домены, SNI-пул и маршрутизация (01.01.2027)
+
+Подробный разбор гайдов и таблиц IP — [docs/RESEARCH_ANTIGRAVITY.md](docs/RESEARCH_ANTIGRAVITY.md).
+
+- **Что нужно Antigravity**: backend-хосты `cloudcode-pa.googleapis.com`,
+  `daily-cloudcode-pa.googleapis.com`, `antigravity*.googleapis.com`,
+  `aicode*.googleapis.com`, `cloudaicompanion*`, `jetski-webchannel`, а также
+  OAuth `www.googleapis.com` / `oauth2.googleapis.com` — они геоблокируются по IP.
+  `accounts.google.com` намеренно **не** идёт через SNI-прокси (капча Google на
+  общих IP).
+- **`AI_DOMAINS` расширены с 45 до 106 суффиксов** (Antigravity IDE/desktop/CLI,
+  Code Assist, Gemini/AI Studio/NotebookLM/Jules/Stitch/Flow/Opal + OAuth).
+- **Исправлено скрытое окно регрессии**: раньше один IP webshift `31.31.207.68`
+  раздавался всем AI-доменам, хотя webshift обслуживает только их часть (39 из
+  106). Теперь `ai_exit.rs` (схема кэша v2) проверяет **каждый домен отдельным
+  WebPKI TLS-хендшейком** по пулу из 6 проверенных SNI-прокси (pereval
+  `144.31.159.185`, bezmezhau `31.58.216.201`/`143.20.64.55`, magicdns
+  `109.120.187.249`, dagami `179.254.186.80`, luma `91.218.247.249`) + webshift
+  discovery; 16 потоков, таймаут 1 с/кандидат. Итог: **104 из 106** доменов
+  получили персональный SNI-IP (webshift 39, pereval 48, bezmezhau 6, magicdns 11),
+  холодный резолв ~8 с, кэш 30 мин. Для `openai.com` / `oaistatic.com` /
+  `oaiusercontent.com` TLS проверяется по реальным хостам (`api.openai.com`,
+  `cdn.oaistatic.com`, `files.oaiusercontent.com`).
+- **Правила mihomo**: `hosts: '+.domain': ip` + `DOMAIN-SUFFIX,<domain>,DIRECT`
+  до AI-правил; остальные AI-домены → `AI-EXIT` (relay/WARP); `www.googleapis.com`
+  и `oauth2.googleapis.com` идут через SNI-прокси (magicdns), а не с RU-WARP.
+  Для Antigravity рекомендуется **TUN-режим**: Go `language_server`/CLI `agy` не
+  всегда используют системный прокси.
+- **Проверка**: `entries=104`, `sources webshift 39 / pereval 48 / bezmezhau 6 /
+  magicdns 11`, TLS-пробы 10 ключевых доменов (Gemini, OpenAI, `daily-cloudcode-pa`,
+  `cloudcode-pa`, `antigravity*`, `aicode`, `www.googleapis.com`,
+  `oauth2.googleapis.com`) зелёные; `cargo test` — **59 passed**; clippy чисто.
+- `make-dist.ps1` теперь собирает через staging и синхронизирует поверх занятых
+  файлов (не ломает `dist`, если Mila/Telegram-прокси запущены или драйвер
+  `WinDivert64.sys` загружен); при сборке был именно такой случай — dist
+  восстановлен, zip 58.2 МБ, Mila запущена.
 
 ## Репозиторий, лицензия и сторонние компоненты
 
