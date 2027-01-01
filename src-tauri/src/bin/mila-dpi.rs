@@ -33,8 +33,10 @@ use std::time::Duration;
 use mila::dpi::{AutopickResult, DpiJob, DpiStatus};
 use mila::tun::{TunJob, TunStatus};
 
-/// Direct probes used to score a DPI strategy (all three are blocked/throttled without DPI).
-const PROBE_IDS: [&str; 3] = ["youtube", "discord", "github"];
+/// Direct probes used to score a DPI strategy (all are blocked/throttled without DPI).
+/// `youtube_cdn` downloads a >16 KiB image to catch DPI boxes that cut TLS streams at 16 KiB
+/// (same idea as portmaster-rust's probe_16kb_cap).
+const PROBE_IDS: [&str; 4] = ["youtube", "discord", "github", "youtube_cdn"];
 const SETTLE_BEFORE_PROBE_MS: u64 = 1800;
 /// Give WinDivert a moment to release the driver between candidate restarts.
 const WINWS_RESTART_PAUSE_MS: u64 = 350;
@@ -308,9 +310,45 @@ fn run_autopick(
         let full_score = res.score == max_score;
         results.push(res);
         if full_score {
-            // First strategy that passes every canary wins — remaining candidates cannot beat it.
-            log(run_dir, "autopick: full score reached, stopping the screening early");
-            break;
+            // Post-switch confirmation (idea from portmaster-rust: "winner is checked again
+            // after switching"): respawn the candidate and repeat every probe on the live
+            // route. Only a repeated full score stops the screening; a flaky winner is killed
+            // and the remaining candidates are still tried.
+            log(run_dir, &format!("autopick: {} reached full score, confirming after switch", cand.id));
+            let mut confirm_child = match spawn_winws(job, &cand.args) {
+                Ok(c) => c,
+                Err(e) => {
+                    log(run_dir, &format!("autopick: confirm spawn failed for {}: {e}", cand.id));
+                    continue;
+                }
+            };
+            std::thread::sleep(Duration::from_millis(SETTLE_BEFORE_PROBE_MS));
+            if stop_requested(run_dir, parent_pid) {
+                let _ = confirm_child.kill();
+                let _ = confirm_child.wait();
+                return Ok(None);
+            }
+            let confirm_alive = matches!(confirm_child.try_wait(), Ok(None));
+            let (c_score, c_ok, c_ms, c_err) = if confirm_alive {
+                score_current_dpi()
+            } else {
+                (0, Vec::new(), 0, Some("winws завершился до подтверждения".to_string()))
+            };
+            log(
+                run_dir,
+                &format!(
+                    "autopick: confirm {} -> score {}/{} ok={:?} {}ms err={:?}",
+                    cand.id, c_score, max_score, c_ok, c_ms, c_err
+                ),
+            );
+            if c_score == max_score {
+                log(run_dir, &format!("autopick: confirmed winner {} ({})", cand.id, cand.name));
+                return Ok(Some((confirm_child, cand.id.clone(), cand.name.clone(), results)));
+            }
+            let _ = confirm_child.kill();
+            let _ = confirm_child.wait();
+            std::thread::sleep(Duration::from_millis(WINWS_RESTART_PAUSE_MS));
+            log(run_dir, "autopick: confirmation failed, продолжаю перебор");
         }
     }
 

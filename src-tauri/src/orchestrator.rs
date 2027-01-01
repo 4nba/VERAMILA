@@ -1176,10 +1176,18 @@ mod tests {
             ..Settings::default()
         };
         s.save(&dir).unwrap();
+        // Use an ephemeral port: a running Mila instance may already hold 1443.
+        let tg_port = free_port();
+        std::fs::write(
+            dir.join("tg.json"),
+            serde_json::json!({ "secret": "00112233445566778899aabbccddeeff", "port": tg_port }).to_string(),
+        )
+        .unwrap();
 
         let mut o = Orchestrator::new(dir.clone(), paths::runtime_dir());
         assert!(o.tg_available);
         assert!(!o.snapshot().tg.running);
+        assert_eq!(o.tg.port, tg_port, "tg.json port must be honoured");
 
         o.set_tg(true).expect("start tg proxy");
         let mut snap = o.snapshot();

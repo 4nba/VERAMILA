@@ -285,13 +285,20 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
   `default` обязателен. ID и имена нормализуются (`general (FAKE TLS AUTO).bat` →
   `fake_tls_auto`), выбор стратегии в настройках показывает все.
 - **Порядок Автопилота**: `default` → `alt6` → `alt`, `alt2`, `alt3`, … (числовой
-  порядок, не алфавитный) → остальные по алфавиту. Хелпер **останавливает перебор
-  на первой стратегии с полным счётом 3/3** (YouTube + Discord + GitHub) — при
-  рабочем `default` проверяется один кандидат, а не 22. Общий дедлайн увеличен до
-  420 с на случай, если все ранние кандидаты слабые.
+  порядок, не алфавитный) → остальные по алфавиту.
+- **Пробы Автопилота (4/4)**: YouTube, Discord, GitHub и **YouTube CDN 16 КБ**
+  (`i.ytimg.com`, минимум 18 000 байт — ловит DPI-обрезку TLS на 16 КБ); каждый
+  проб теперь реально читает тело ответа (до 8 КБ, CDN — до 48 КБ), а не только
+  HTTP-заголовки. При рабочем `default` кандидат подтверждается после
+  переключения (повторный запуск + повторные пробы), и только тогда перебор
+  останавливается; при провале подтверждения перебор продолжается. Общий дедлайн
+  420 с на случай слабых кандидатов. Идеи — из `portmaster-rust` (см.
+  [docs/RESEARCH_PORTMASTER_RUST.md](docs/RESEARCH_PORTMASTER_RUST.md)).
 - Проверено: оба комплекта (1.10.4 в `runtime\`, 2.0.0 в temp-runtime) разобраны
-  полностью, `dpi::tests::*` (включая `autopick_rank_orders_presets_naturally`)
-  зелёные.
+  полностью, `dpi::tests::*` (включая `autopick_rank_orders_presets_naturally`),
+  `canary::tests::probe_reads_body_and_detects_16k_cap` (локальный сервер: 20 КБ
+  проходит, 4 КБ и обрезанный поток — нет) и
+  `autopilot_selected_probes_include_youtube_cdn_16kb` зелёные.
 - **Порты по умолчанию — 17897 (mixed) и 19099 (controller)** (29.12.2026):
   старые дефолты 7897/9099 совпадали с Clash Verge. При запуске сохранённые
   пары 7897/9099 и 7898/9099 (авто-fallback прошлой сборки) автоматически
@@ -308,7 +315,7 @@ Egress через WARP AWG: `ip=104.28.245.234 loc=RU colo=ARN warp=on` — по
   `mihomo TUN готов (Wintun): mixed :7898` → **автоматические канарейки 5/5
   зелёные** (Gemini 302, OpenAI 401, YouTube/Discord/GitHub 200, egress
   RU/ARN warp=on) без ручного «Проверить снова».
-- **Проверка**: `cargo test -- --test-threads=1` — **56 passed, 0 failed**
+- **Проверка**: `cargo test -- --test-threads=1` — **58 passed, 0 failed**
   (новые: `tun_config_enables_tun_and_avoids_dns_loop`,
   `tun_configs_pass_mihomo_dash_t` — `mihomo -t` с TUN, `tun::tests::*`,
   `settings::*`), clippy чисто; не-elevated прогон `mila-dpi.exe --tun-job`:

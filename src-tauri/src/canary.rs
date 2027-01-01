@@ -1,5 +1,6 @@
 //! Canary probes: real end-to-end checks through the active route.
 
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,13 @@ pub struct Egress {
     pub error: String,
 }
 
+/// Regular probes read a small body sample (headers alone can pass while the body is cut).
+const DEFAULT_BODY_LIMIT: u64 = 8 * 1024;
+/// DPI boxes commonly truncate TLS streams at ~16 KiB; this image is >16 KiB and is used
+/// by the DPI autopilot to detect such caps (idea from portmaster-rust's probe_16kb_cap).
+const CDN_MIN_BYTES: usize = 18_000;
+const CDN_BODY_LIMIT: u64 = 48 * 1024;
+
 struct Spec {
     id: &'static str,
     name: &'static str,
@@ -35,6 +43,13 @@ struct Spec {
     /// gemini.google.com means the SNI-proxy route works (the redirect may lead to
     /// Google's "unusual traffic" captcha page, which returns 429 and is not a geo-block).
     follow_redirects: bool,
+    /// Show in the user-facing canary suite (`run_suite`). Extra probes (like the
+    /// 16 KiB CDN cap check) are only used by the DPI autopilot via `run_selected`.
+    ui: bool,
+    /// Minimum number of body bytes that must be read for the probe to pass.
+    min_body: usize,
+    /// Upper bound for body reading (keeps slow/tarpit responses bounded by agent timeout).
+    body_limit: u64,
 }
 
 fn accept_2xx_3xx(c: u16) -> bool {
@@ -46,15 +61,16 @@ fn accept_openai(c: u16) -> bool {
 }
 
 const SPECS: &[Spec] = &[
-    Spec { id: "gemini", name: "Gemini", url: "https://gemini.google.com/", accept: accept_2xx_3xx, follow_redirects: false },
-    Spec { id: "openai", name: "OpenAI API", url: "https://api.openai.com/v1/models", accept: accept_openai, follow_redirects: true },
-    Spec { id: "youtube", name: "YouTube", url: "https://www.youtube.com/", accept: accept_2xx_3xx, follow_redirects: true },
-    Spec { id: "discord", name: "Discord", url: "https://discord.com/", accept: accept_2xx_3xx, follow_redirects: true },
-    Spec { id: "github", name: "GitHub", url: "https://github.com/", accept: accept_2xx_3xx, follow_redirects: true },
+    Spec { id: "gemini", name: "Gemini", url: "https://gemini.google.com/", accept: accept_2xx_3xx, follow_redirects: false, ui: true, min_body: 0, body_limit: DEFAULT_BODY_LIMIT },
+    Spec { id: "openai", name: "OpenAI API", url: "https://api.openai.com/v1/models", accept: accept_openai, follow_redirects: true, ui: true, min_body: 0, body_limit: DEFAULT_BODY_LIMIT },
+    Spec { id: "youtube", name: "YouTube", url: "https://www.youtube.com/", accept: accept_2xx_3xx, follow_redirects: true, ui: true, min_body: 0, body_limit: DEFAULT_BODY_LIMIT },
+    Spec { id: "discord", name: "Discord", url: "https://discord.com/", accept: accept_2xx_3xx, follow_redirects: true, ui: true, min_body: 0, body_limit: DEFAULT_BODY_LIMIT },
+    Spec { id: "github", name: "GitHub", url: "https://github.com/", accept: accept_2xx_3xx, follow_redirects: true, ui: true, min_body: 0, body_limit: DEFAULT_BODY_LIMIT },
+    Spec { id: "youtube_cdn", name: "YouTube CDN 16KB", url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", accept: accept_2xx_3xx, follow_redirects: true, ui: false, min_body: CDN_MIN_BYTES, body_limit: CDN_BODY_LIMIT },
 ];
 
 pub fn probe_ids() -> Vec<&'static str> {
-    SPECS.iter().map(|s| s.id).collect()
+    SPECS.iter().filter(|s| s.ui).map(|s| s.id).collect()
 }
 
 fn make_agent(proxy_port: Option<u16>, follow_redirects: bool) -> Result<ureq::Agent, String> {
@@ -71,15 +87,44 @@ fn make_agent(proxy_port: Option<u16>, follow_redirects: bool) -> Result<ureq::A
     Ok(b.build())
 }
 
-fn probe_once(agent: &ureq::Agent, url: &str) -> (Option<u16>, String) {
+struct ProbeOutcome {
+    status: Option<u16>,
+    bytes: usize,
+    note: String,
+    body_ok: bool,
+}
+
+fn read_body(resp: ureq::Response, limit: u64) -> (usize, Option<String>) {
+    let mut buf = Vec::new();
+    match resp.into_reader().take(limit).read_to_end(&mut buf) {
+        Ok(_) => (buf.len(), None),
+        Err(e) => (buf.len(), Some(format!("тело прервано после {} байт: {e}", buf.len()))),
+    }
+}
+
+/// Performs the request and actually reads up to `body_limit` bytes of the response body:
+/// headers alone can succeed through a DPI that stalls or cuts the TLS stream afterwards.
+fn probe_once(agent: &ureq::Agent, url: &str, body_limit: u64) -> ProbeOutcome {
     match agent.get(url).call() {
         Ok(resp) => {
             let code = resp.status();
+            let (bytes, body_err) = read_body(resp, body_limit);
+            if let Some(e) = body_err {
+                return ProbeOutcome { status: Some(code), bytes, note: e, body_ok: false };
+            }
             let note = if (300..400).contains(&code) { format!("HTTP {code} (redirect)") } else { String::new() };
-            (Some(code), note)
+            ProbeOutcome { status: Some(code), bytes, note, body_ok: true }
         }
-        Err(ureq::Error::Status(code, _)) => (Some(code), format!("HTTP {code}")),
-        Err(ureq::Error::Transport(t)) => (None, t.to_string()),
+        Err(ureq::Error::Status(code, resp)) => {
+            let (bytes, body_err) = read_body(resp, body_limit);
+            let mut note = format!("HTTP {code}");
+            if let Some(e) = body_err {
+                note = format!("{note}; {e}");
+                return ProbeOutcome { status: Some(code), bytes, note, body_ok: false };
+            }
+            ProbeOutcome { status: Some(code), bytes, note, body_ok: true }
+        }
+        Err(ureq::Error::Transport(t)) => ProbeOutcome { status: None, bytes: 0, note: t.to_string(), body_ok: false },
     }
 }
 
@@ -106,27 +151,49 @@ fn pick_agent(
     }
 }
 
+/// Backwards-compatible single probe with default body limits (used by tests/helpers).
 pub fn probe(agent: &ureq::Agent, id: &str, name: &str, url: &str, via: &str, accept: fn(u16) -> bool) -> CanaryResult {
-    let t0 = Instant::now();
-    let (status, note) = probe_once(agent, url);
-    let ms = t0.elapsed().as_millis() as u64;
-    let ok = status.map(accept).unwrap_or(false);
-    CanaryResult { id: id.into(), name: name.into(), url: url.into(), ok, status, ms, via: via.into(), note }
+    probe_spec(agent, id, name, url, via, accept, 0, DEFAULT_BODY_LIMIT)
 }
 
-/// Runs the canary suite in parallel.
+#[allow(clippy::too_many_arguments)]
+fn probe_spec(
+    agent: &ureq::Agent,
+    id: &str,
+    name: &str,
+    url: &str,
+    via: &str,
+    accept: fn(u16) -> bool,
+    min_body: usize,
+    body_limit: u64,
+) -> CanaryResult {
+    let t0 = Instant::now();
+    let out = probe_once(agent, url, body_limit);
+    let ms = t0.elapsed().as_millis() as u64;
+    let mut note = out.note;
+    let mut ok = out.body_ok && out.status.map(accept).unwrap_or(false);
+    if ok && out.bytes < min_body {
+        ok = false;
+        let msg = format!("тело {} байт < {} (обрезка DPI?)", out.bytes, min_body);
+        note = if note.is_empty() { msg } else { format!("{note}; {msg}") };
+    }
+    CanaryResult { id: id.into(), name: name.into(), url: url.into(), ok, status: out.status, ms, via: via.into(), note }
+}
+
+/// Runs the user-facing canary suite in parallel.
 /// - `proxy_port`: mihomo mixed port (`None` = direct).
 /// - `direct_ids`: ids forced to go direct even when a proxy is configured (Hybrid mode:
 ///   YouTube/Discord must validate the DPI bypass, AI services validate the tunnel exit).
 pub fn run_suite(proxy_port: Option<u16>, direct_ids: &[String]) -> Result<Vec<CanaryResult>, String> {
     let agents = agents_for(proxy_port)?;
     let mut handles = Vec::new();
-    for spec in SPECS {
+    for spec in SPECS.iter().filter(|s| s.ui) {
         let via_direct = proxy_port.is_none() || direct_ids.iter().any(|d| d == spec.id);
         let agent = pick_agent(&agents, !via_direct, spec.follow_redirects);
         let via = if via_direct { "direct" } else { "proxy" };
-        let (id, name, url, accept) = (spec.id, spec.name, spec.url, spec.accept);
-        handles.push(std::thread::spawn(move || probe(&agent, id, name, url, via, accept)));
+        let (id, name, url, accept, min_body, body_limit) =
+            (spec.id, spec.name, spec.url, spec.accept, spec.min_body, spec.body_limit);
+        handles.push(std::thread::spawn(move || probe_spec(&agent, id, name, url, via, accept, min_body, body_limit)));
     }
 
     let mut out = Vec::new();
@@ -137,6 +204,7 @@ pub fn run_suite(proxy_port: Option<u16>, direct_ids: &[String]) -> Result<Vec<C
 }
 
 /// Runs only the selected probe ids in parallel (used by the DPI autopilot scoring).
+/// All specs are addressable here, including the non-UI `youtube_cdn` 16 KiB cap check.
 pub fn run_selected(proxy_port: Option<u16>, ids: &[&str]) -> Result<Vec<CanaryResult>, String> {
     let agents = agents_for(proxy_port)?;
     let mut handles = Vec::new();
@@ -147,8 +215,9 @@ pub fn run_selected(proxy_port: Option<u16>, ids: &[&str]) -> Result<Vec<CanaryR
         let use_proxy = proxy_port.is_some();
         let agent = pick_agent(&agents, use_proxy, spec.follow_redirects);
         let via = if use_proxy { "proxy" } else { "direct" };
-        let (id, name, url, accept) = (spec.id, spec.name, spec.url, spec.accept);
-        handles.push(std::thread::spawn(move || probe(&agent, id, name, url, via, accept)));
+        let (id, name, url, accept, min_body, body_limit) =
+            (spec.id, spec.name, spec.url, spec.accept, spec.min_body, spec.body_limit);
+        handles.push(std::thread::spawn(move || probe_spec(&agent, id, name, url, via, accept, min_body, body_limit)));
     }
     let mut out = Vec::new();
     for h in handles {
@@ -203,6 +272,50 @@ mod tests {
         assert!(e.error.is_empty());
     }
 
+    fn serve_http(content_length: usize, send_bytes: usize) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(&vec![b'x'; send_bytes]);
+                let _ = sock.flush();
+            }
+        });
+        (format!("http://{addr}/"), handle)
+    }
+
+    #[test]
+    fn probe_reads_body_and_detects_16k_cap() {
+        let agent = make_agent(None, true).unwrap();
+        // 20 KB body: passes the 18 KB minimum.
+        let (url, h) = serve_http(20_000, 20_000);
+        let ok = probe_spec(&agent, "cdn", "CDN", &url, "direct", accept_2xx_3xx, 18_000, CDN_BODY_LIMIT);
+        h.join().unwrap();
+        assert!(ok.ok, "20KB body must pass: {ok:?}");
+        assert_eq!(ok.status, Some(200));
+
+        // 4 KB body: header 200 is not enough, the 16 KiB DPI cap check must fail.
+        let (url, h) = serve_http(4_000, 4_000);
+        let short = probe_spec(&agent, "cdn", "CDN", &url, "direct", accept_2xx_3xx, 18_000, CDN_BODY_LIMIT);
+        h.join().unwrap();
+        assert!(!short.ok, "4KB body must fail 18KB minimum: {short:?}");
+        assert!(short.note.contains("18000"), "note should explain the cap: {}", short.note);
+
+        // Truncated stream (Content-Length 50000, only 100 bytes sent): body read fails.
+        let (url, h) = serve_http(50_000, 100);
+        let cut = probe_spec(&agent, "cdn", "CDN", &url, "direct", accept_2xx_3xx, 18_000, CDN_BODY_LIMIT);
+        h.join().unwrap();
+        assert!(!cut.ok, "truncated body must fail: {cut:?}");
+    }
+
     #[test]
     fn suite_returns_all_probe_ids() {
         let res = run_suite(None, &[]).unwrap();
@@ -210,6 +323,8 @@ mod tests {
         for id in probe_ids() {
             assert!(ids.contains(&id), "missing probe {id}");
         }
+        assert!(!ids.contains(&"youtube_cdn"), "CDN cap probe is autopilot-only, not a UI canary");
+        assert_eq!(res.len(), 5);
         for r in &res {
             eprintln!("{} ({}) -> ok={} status={:?} {}ms {}", r.name, r.via, r.ok, r.status, r.ms, r.note);
         }
@@ -222,6 +337,16 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&"github") && ids.contains(&"youtube"));
         assert!(res.iter().all(|r| r.via == "direct"));
+    }
+
+    #[test]
+    fn autopilot_selected_probes_include_youtube_cdn_16kb() {
+        let ids = ["youtube", "discord", "github", "youtube_cdn"];
+        let res = run_selected(None, &ids).unwrap();
+        assert_eq!(res.len(), 4);
+        let cdn = res.iter().find(|r| r.id == "youtube_cdn").expect("youtube_cdn probe");
+        eprintln!("youtube_cdn -> ok={} status={:?} {}ms {}", cdn.ok, cdn.status, cdn.ms, cdn.note);
+        assert!(cdn.ok, "youtube_cdn 16KB probe must pass on direct connection: {cdn:?}");
     }
 
     #[test]
